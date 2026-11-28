@@ -1,0 +1,189 @@
+name: BinDriveStore
+options:
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) APP_STORE"
+    DEVELOPMENT_TEAM: YOUR_TEAM_ID
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_HARDENED_RUNTIME: YES
+    DEVELOPMENT_LANGUAGE: zh-Hans
+    BINDRIVE_APP_GROUP: YOUR_TEAM_ID.com.workbuddy.bindrive.store
+    BINDRIVE_PROVIDER_DISPLAY_NAME: BinDrive App Store File Provider
+    MARKETING_VERSION: 1.0
+    CURRENT_PROJECT_VERSION: 4
+  configs:
+    Debug:
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) APP_STORE DEBUG"
+targets:
+  BinDriveCore:
+    type: framework
+    platform: macOS
+    sources:
+      - path: ../BinDrive/Sources/SharedCore
+        excludes:
+          - LicenseEntitlement.swift
+      - path: Configuration/Core/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    dependencies:
+      - sdk: libsqlite3.tbd
+      - sdk: Security.framework
+      - sdk: IOKit.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.workbuddy.bindrive.ios.core
+        GENERATE_INFOPLIST_FILE: YES
+        SKIP_INSTALL: YES
+
+  BinDriveAuth:
+    type: framework
+    platform: macOS
+    sources:
+      - ../BinDrive/Sources/Authentication/SynologyNASService.swift
+      - ../BinDrive/Sources/Authentication/NASNewFileCommitter.swift
+      - ../BinDrive/Sources/Authentication/NASDirectoryCommitter.swift
+      - ../BinDrive/Sources/Authentication/LocalUploadExecutor.swift
+      - ../BinDrive/Sources/Authentication/LocalDirectoryExecutor.swift
+      - ../BinDrive/Sources/Authentication/LocalUploadDiscovery.swift
+      - ../BinDrive/Sources/Authentication/LocalUploadCoordinator.swift
+      - ../BinDrive/Sources/Authentication/LocalUploadTransport.swift
+      - ../BinDrive/Sources/Authentication/LocalUploadBootstrapIdentity.swift
+      - ../BinDrive/Sources/Authentication/TailscaleAuthKeyMinter.swift
+      - path: Configuration/Auth/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    dependencies:
+      - target: BinDriveCore
+      - sdk: Security.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.workbuddy.bindrive.ios.auth
+        GENERATE_INFOPLIST_FILE: YES
+        SKIP_INSTALL: YES
+
+  BinDriveFileProvider:
+    type: app-extension
+    platform: macOS
+    sources:
+      - ../BinDrive/Sources/FileProviderExtension
+      - path: ../BinDrive/Resources/FileProvider
+        buildPhase: resources
+      - path: Configuration/FileProvider/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    dependencies:
+      - target: BinDriveCore
+      - target: BinDriveAuth
+        embed: true
+    entitlements:
+      path: Configuration/FileProvider.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.application-groups:
+          - YOUR_TEAM_ID.com.workbuddy.bindrive.store
+        com.apple.security.network.client: true
+        keychain-access-groups:
+          - "$(AppIdentifierPrefix)com.workbuddy.bindrive.ios"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.workbuddy.bindrive.ios.fileprovider
+        INFOPLIST_FILE: Configuration/FileProvider-Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+
+  BinDrive:
+    type: application
+    platform: macOS
+    sources:
+      - ../BinDrive/Sources/MenuBarApp/BinDriveApp.swift
+      - ../BinDrive/Sources/MenuBarApp/BinDriveLaunch.swift
+      - Sources/StoreDemoView.swift
+      - Sources/StoreLicenseModel.swift
+      - Sources/StoreCustomSearch.swift
+      - Sources/StoreTimeMachineManagement.swift
+      - ../BinDrive/Sources/MenuBarApp/NASAppModel.swift
+      - ../BinDrive/Sources/MenuBarApp/NASLocalUploadRuntime.swift
+      - ../BinDrive/Sources/MenuBarApp/NASOnboardingModel.swift
+      - ../BinDrive/Sources/MenuBarApp/NASOnboardingView.swift
+      - ../BinDrive/Sources/MenuBarApp/MobilePairingQRView.swift
+      - ../BinDrive/Sources/MenuBarApp/MobilePairingServer.swift
+      - ../BinDrive/Sources/MenuBarApp/PairingProtocol.swift
+      - ../BinDrive/Sources/MenuBarApp/MaterializedSetReader.swift
+      - ../BinDrive/Sources/MenuBarApp/PinnedFileMaterializer.swift
+      - ../BinDrive/Sources/MenuBarApp/EvictionCompletionVerifier.swift
+      - ../BinDrive/Sources/MenuBarApp/TailscaleRecoveryPolicy.swift
+      - ../BinDrive/Sources/MenuBarApp/MenuBarSyncStatus.swift
+      - ../BinDrive/Sources/MenuBarApp/NASMenuContentView.swift
+      - ../BinDrive/Sources/MenuBarApp/InputMethodSwitching.swift
+      - ../BinDrive/Sources/MenuBarApp/MenuBarIconHiding.swift
+      - ../BinDrive/Sources/MenuBarApp/MenuBarLayoutTopology.swift
+      - ../BinDrive/Sources/MenuBarApp/MenuBarLayoutLifecycle.swift
+      - ../BinDrive/Sources/MenuBarApp/MenuBarWindowBridge.swift
+      - ../BinDrive/Sources/MenuBarApp/MenuBarEventLoop.swift
+      - ../BinDrive/Sources/MenuBarApp/MenuBarEventRelay.swift
+      - ../BinDrive/Sources/MenuBarApp/MenuBarPointerLease.swift
+      - ../BinDrive/Sources/MenuBarApp/MenuBarMoveExecutor.swift
+      - ../BinDrive/Sources/MenuBarApp/MenuBarRecoveryPlan.swift
+      - ../BinDrive/Sources/MenuBarApp/ScrollOptimization.swift
+      - ../BinDrive/Sources/MenuBarApp/MenuTabVisibilityStore.swift
+      - path: ../BinDrive/Sources/MenuBarApp/Search
+        excludes:
+          - CustomSearchService.swift
+      - ../BinDrive/Sources/MenuBarApp/Home
+      - path: ../BinDrive/Resources/Assets.xcassets
+        buildPhase: resources
+      - path: Configuration/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: Resources/ThirdPartyNotices.txt
+        buildPhase: resources
+      - path: DemoFiles
+        buildPhase: resources
+        type: folder
+    dependencies:
+      - target: BinDriveCore
+      - target: BinDriveAuth
+      - target: BinDriveFileProvider
+        embed: true
+      - sdk: Security.framework
+      - sdk: Carbon.framework
+      - sdk: IOKit.framework
+    entitlements:
+      path: Configuration/App.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.application-groups:
+          - YOUR_TEAM_ID.com.workbuddy.bindrive.store
+        com.apple.security.network.client: true
+        com.apple.security.network.server: true
+        keychain-access-groups:
+          - "$(AppIdentifierPrefix)com.workbuddy.bindrive.ios"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.workbuddy.bindrive.ios
+        INFOPLIST_FILE: Configuration/App-Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        PRODUCT_NAME: BinDrive
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    postBuildScripts:
+      - name: Embed sandboxed network helper
+        script: |
+          set -euo pipefail
+          helper_source="${SRCROOT}/../BinDrive/Resources/bindrive-tsnet"
+          helper_destination="${TARGET_BUILD_DIR}/${CONTENTS_FOLDER_PATH}/Helpers/bindrive-tsnet"
+          mkdir -p "$(dirname "${helper_destination}")"
+          ditto "${helper_source}" "${helper_destination}"
+          chmod 0755 "${helper_destination}"
+          if [[ "${CODE_SIGNING_ALLOWED:-YES}" != "NO" && -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]]; then
+            codesign --force --options runtime --sign "${EXPANDED_CODE_SIGN_IDENTITY}" \
+              --entitlements "${SRCROOT}/Configuration/Helper.entitlements" \
+              -i com.workbuddy.bindrive.ios.tsnet "${helper_destination}"
+          fi
+schemes:
+  BinDrive:
+    build:
+      targets:
+        BinDrive: all
+        BinDriveFileProvider: all
+        BinDriveCore: all
+        BinDriveAuth: all

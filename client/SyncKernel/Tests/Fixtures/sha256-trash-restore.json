@@ -1,0 +1,99 @@
+{
+  "initial": {
+    "id": "object-89373d8d8d6aad38168c7d53b9b44c2b37b75c65455ea0d52eb9de7c7d295447",
+    "client": "mac",
+    "native_id": "nas-remote-b023232336070b5356a71aedf7a7dd255a211df3d0a7f7651da84089d0208f6c",
+    "parent": "object-c79b57f4a56a08e002db93d72f309d428822b9b6cbf85b5aa0763856106a7d64",
+    "revision": "1601217d59e0c2d6d78cfb25ee3df12d1f289bd966faba8ca6223de1d74cab74",
+    "observation": {
+      "path": "sample",
+      "kind": "file",
+      "device": 2307,
+      "inode": 146276483,
+      "size": 8,
+      "mtime_ns": 1795274198747140859,
+      "ctime_ns": 1795274198747140859,
+      "sha256": "1c34f88707b55e6104c4eb20e71ffa3d33e414b71ef689a15fad0640d0ac58cb",
+      "md5": "",
+      "physical_id": "dc63e4a7108075c9b456a8c0de77eb36197c4948056642fc0af3372826f13ce8",
+      "digest_version": 2
+    },
+    "deleted": false
+  },
+  "restore": {
+    "operation": "new-restore",
+    "request_digest": "fb981b63bb357c8d315052ace2dbaf776e7891ed1e5a7962b934632e561babfd",
+    "object": {
+      "id": "object-89373d8d8d6aad38168c7d53b9b44c2b37b75c65455ea0d52eb9de7c7d295447",
+      "client": "mac",
+      "native_id": "nas-remote-b023232336070b5356a71aedf7a7dd255a211df3d0a7f7651da84089d0208f6c",
+      "parent": "object-c79b57f4a56a08e002db93d72f309d428822b9b6cbf85b5aa0763856106a7d64",
+      "revision": "fb981b63bb357c8d315052ace2dbaf776e7891ed1e5a7962b934632e561babfd",
+      "observation": {
+        "path": "restored",
+        "kind": "file",
+        "device": 2307,
+        "inode": 146276483,
+        "size": 8,
+        "mtime_ns": 1795274198747140859,
+        "ctime_ns": 1795274198877144180,
+        "sha256": "1c34f88707b55e6104c4eb20e71ffa3d33e414b71ef689a15fad0640d0ac58cb",
+        "md5": "",
+        "physical_id": "dc63e4a7108075c9b456a8c0de77eb36197c4948056642fc0af3372826f13ce8",
+        "digest_version": 2
+      },
+      "deleted": false
+    }
+  },
+  "restoreRequest": {
+    "scope": "scope",
+    "client": "mac",
+    "operation": "new-restore",
+    "action": "restore-trash",
+    "native_id": "nas-remote-b023232336070b5356a71aedf7a7dd255a211df3d0a7f7651da84089d0208f6c",
+    "object_id": "object-89373d8d8d6aad38168c7d53b9b44c2b37b75c65455ea0d52eb9de7c7d295447",
+    "expected_revision": "d19422a555a557a9301a513ed4d1a7bbf6a89b37cc48054fbd919254bc61b0c5",
+    "parent": "object-c79b57f4a56a08e002db93d72f309d428822b9b6cbf85b5aa0763856106a7d64",
+    "name": "restored",
+    "sha256": "",
+    "size": 0
+  },
+  "trash": {
+    "operation": "new-trash",
+    "request_digest": "d19422a555a557a9301a513ed4d1a7bbf6a89b37cc48054fbd919254bc61b0c5",
+    "object": {
+      "id": "object-89373d8d8d6aad38168c7d53b9b44c2b37b75c65455ea0d52eb9de7c7d295447",
+      "client": "mac",
+      "native_id": "nas-remote-b023232336070b5356a71aedf7a7dd255a211df3d0a7f7651da84089d0208f6c",
+      "parent": "object-c79b57f4a56a08e002db93d72f309d428822b9b6cbf85b5aa0763856106a7d64",
+      "revision": "d19422a555a557a9301a513ed4d1a7bbf6a89b37cc48054fbd919254bc61b0c5",
+      "observation": {
+        "path": "sample",
+        "kind": "file",
+        "device": 2307,
+        "inode": 146276483,
+        "size": 8,
+        "mtime_ns": 1795274198747140859,
+        "ctime_ns": 1795274198797142136,
+        "sha256": "1c34f88707b55e6104c4eb20e71ffa3d33e414b71ef689a15fad0640d0ac58cb",
+        "md5": "",
+        "physical_id": "dc63e4a7108075c9b456a8c0de77eb36197c4948056642fc0af3372826f13ce8",
+        "digest_version": 2
+      },
+      "deleted": true
+    }
+  },
+  "trashRequest": {
+    "scope": "scope",
+    "client": "mac",
+    "operation": "new-trash",
+    "action": "trash",
+    "native_id": "nas-remote-b023232336070b5356a71aedf7a7dd255a211df3d0a7f7651da84089d0208f6c",
+    "object_id": "object-89373d8d8d6aad38168c7d53b9b44c2b37b75c65455ea0d52eb9de7c7d295447",
+    "expected_revision": "1601217d59e0c2d6d78cfb25ee3df12d1f289bd966faba8ca6223de1d74cab74",
+    "parent": "",
+    "name": "",
+    "sha256": "",
+    "size": 0
+  }
+}

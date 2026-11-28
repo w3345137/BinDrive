@@ -1,0 +1,7 @@
+include: project.yml
+name: BinDriveMobileVLC
+targets:
+  BinDriveMobile:
+    dependencies:
+      - framework: Frameworks/MobileVLCKit.xcframework
+        embed: true

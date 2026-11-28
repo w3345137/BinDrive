@@ -1,0 +1,39 @@
+# macOS & Xcode
+.DS_Store
+*.xcuserstate
+*.xcresult/
+**/xcuserdata/
+**/DerivedData/
+**/.build/
+**/build/
+**/*.app/
+**/*.dSYM/
+**/*.xcodeproj/
+
+# Generated / Runtime Artifacts
+private/
+work/
+output/
+logs/
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+**/__pycache__/
+*.pyc
+
+# Precompiled Helpers & Third-Party Frameworks
+client/BinDrive/Resources/bindrive-tsnet
+client/BinDrive/Resources/bindrive-smb-uploader
+client/TailscaleHelper/tailscale-helper
+client/BinDriveiOS/Frameworks/MobileVLCKit.xcframework
+client/BinDriveiOS/Tests/Fixtures/*.rmvb
+
+# Secrets & Certificates
+*.key
+*.pem
+*.p12
+*.mobileprovision
+*.base64
+.env
+.env.*

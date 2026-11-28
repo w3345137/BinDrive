@@ -1,0 +1,356 @@
+name: BinDrive
+packages:
+  BinDriveSyncKernel:
+    path: ../SyncKernel
+options:
+  bundleIdPrefix: com.workbuddy
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    DEVELOPMENT_TEAM: YOUR_TEAM_ID
+    CODE_SIGN_STYLE: Automatic
+    CURRENT_PROJECT_VERSION: 502
+    MARKETING_VERSION: 0.1.0
+  configs:
+    Debug:
+      BINDRIVE_ID_SUFFIX: .debug
+      BINDRIVE_DISPLAY_NAME: BinDrive Dev
+      BINDRIVE_PROVIDER_DISPLAY_NAME: BinDrive Dev File Provider
+      BINDRIVE_APP_GROUP: YOUR_TEAM_ID.com.workbuddy.bindrive.shared.debug
+      BINDRIVE_KEYCHAIN_GROUP: com.workbuddy.bindrive.credentials.debug
+      BINDRIVE_URL_SCHEME: bindrive-debug
+    Release:
+      ENABLE_HARDENED_RUNTIME: YES
+      BINDRIVE_ID_SUFFIX: ""
+      BINDRIVE_DISPLAY_NAME: BinDrive
+      BINDRIVE_PROVIDER_DISPLAY_NAME: BinDrive File Provider
+      BINDRIVE_APP_GROUP: YOUR_TEAM_ID.com.workbuddy.bindrive.shared
+      BINDRIVE_KEYCHAIN_GROUP: com.workbuddy.bindrive.credentials
+      BINDRIVE_URL_SCHEME: bindrive
+targets:
+  BinDriveCore:
+    type: framework
+    platform: macOS
+    sources:
+      - Sources/SharedCore
+    dependencies:
+      - sdk: libsqlite3.tbd
+      - sdk: Security.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.workbuddy.bindrive.core
+        GENERATE_INFOPLIST_FILE: YES
+        SKIP_INSTALL: YES
+
+  BinDriveAuth:
+    type: framework
+    platform: macOS
+    sources:
+      - Sources/Authentication/SynologyNASService.swift
+      - Sources/Authentication/NASBackgroundTaskInventory.swift
+      - Sources/Authentication/NASNewFileCommitter.swift
+      - Sources/Authentication/NASDirectoryCommitter.swift
+      - Sources/Authentication/NASDirectoryMoveReconciler.swift
+      - Sources/Authentication/LocalUploadExecutor.swift
+      - Sources/Authentication/LocalDirectoryExecutor.swift
+      - Sources/Authentication/LocalUploadDiscovery.swift
+      - Sources/Authentication/LocalUploadCoordinator.swift
+      - Sources/Authentication/LocalUploadTransport.swift
+      - Sources/Authentication/NASServicePairing.swift
+      - Sources/Authentication/NASNativeIdentityInventory.swift
+      - Sources/Authentication/NASKernelNativeAdapter.swift
+      - Sources/Authentication/NASKernelSession.swift
+      - Sources/Authentication/NASKernelLegacyCoverage.swift
+      - Sources/Authentication/NASKernelBaselineImporter.swift
+      - Sources/Authentication/NASKernelObjectAdapter.swift
+      - Sources/Authentication/LocalUploadBootstrapIdentity.swift
+      - Sources/Authentication/TailscaleAuthKeyMinter.swift
+    dependencies:
+      - target: BinDriveCore
+      - package: BinDriveSyncKernel
+      - sdk: Security.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.workbuddy.bindrive.auth
+        GENERATE_INFOPLIST_FILE: YES
+        SKIP_INSTALL: YES
+
+  BinDriveFileProvider:
+    type: app-extension
+    platform: macOS
+    sources:
+      - Sources/FileProviderExtension
+      - path: Resources/FileProvider
+        buildPhase: resources
+    dependencies:
+      - target: BinDriveCore
+      - target: BinDriveAuth
+        embed: true
+    info:
+      path: Configuration/FileProvider-Info.plist
+      properties:
+        CFBundleDisplayName: "$(BINDRIVE_PROVIDER_DISPLAY_NAME)"
+        NSLocalNetworkUsageDescription: "BinDrive 需要访问局域网内的 NAS，以便在公司或家庭网络下直连同步，不必经过公网。"
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: com.workbuddy.bindrive.icon-decoration.badge.local
+            UTTypeConformsTo: [com.apple.icon-decoration.badge]
+            UTTypeDescription: 已下载到本机
+            UTTypeGlyphName: BinDriveLocalBadge
+            UTTypeIconFile: BinDriveLocalBadge.icns
+          - UTTypeIdentifier: com.workbuddy.bindrive.icon-decoration.badge.syncing
+            UTTypeConformsTo: [com.apple.icon-decoration.badge]
+            UTTypeDescription: 正在同步
+            UTTypeGlyphName: BinDriveSyncingBadge
+            UTTypeIconFile: BinDriveSyncingBadge.icns
+          - UTTypeIdentifier: com.workbuddy.bindrive.icon-decoration.badge.warning
+            UTTypeConformsTo: [com.apple.icon-decoration.badge]
+            UTTypeDescription: 同步遇到问题
+            UTTypeGlyphName: BinDriveWarningBadge
+            UTTypeIconFile: BinDriveWarningBadge.icns
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.fileprovider-nonui
+          NSExtensionFileProviderDocumentGroup: "$(BINDRIVE_APP_GROUP)"
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).FileProviderExtension"
+          NSExtensionFileProviderSupportsEnumeration: true
+          NSExtensionFileProviderDownloadPipelineDepth: 6
+          # 这两个是系统允许的并发回调容量，不是网络并发数。此前只设了下载侧，
+          # 上传侧用系统默认（实测并发被卡在 3）。
+          NSExtensionFileProviderUploadPipelineDepth: 8
+          NSExtensionFileProviderMetadataOnlyUploadPipelineDepth: 8
+          NSExtensionFileProviderAllowsContextualMenuDownloadEntry: false
+          NSExtensionFileProviderAllowsUserControlledEviction: false
+          NSExtensionFileProviderActions:
+            - NSExtensionFileProviderActionIdentifier: com.workbuddy.bindrive.FileProviderActions.KeepDownloaded
+              NSExtensionFileProviderActionName: 下载到本地
+              NSExtensionFileProviderActionActivationRule: 'fileproviderItems.@count > 0 AND SUBQUERY ( fileproviderItems, $item, $item.isTrashed == NO AND $item.userInfo.bindriveCanPin == YES ).@count == fileproviderItems.@count'
+            - NSExtensionFileProviderActionIdentifier: com.workbuddy.bindrive.FileProviderActions.ReleaseSpace
+              NSExtensionFileProviderActionName: 释放空间
+              NSExtensionFileProviderActionActivationRule: 'fileproviderItems.@count > 0 AND SUBQUERY ( fileproviderItems, $item, $item.isTrashed == NO AND $item.userInfo.bindriveCanRelease == YES ).@count == fileproviderItems.@count'
+          NSFileProviderDecorations:
+            - Identifier: com.workbuddy.bindrive.fileprovider.v5.syncing
+              Category: Badge
+              BadgeImageType: com.workbuddy.bindrive.icon-decoration.badge.syncing
+              Label:
+                NSStringFormat: 正在同步
+            - Identifier: com.workbuddy.bindrive.fileprovider.v4.local
+              Category: Badge
+              BadgeImageType: com.workbuddy.bindrive.icon-decoration.badge.local
+              Label:
+                NSStringFormat: 已下载到本机
+            - Identifier: com.workbuddy.bindrive.fileprovider.v5.warning
+              Category: Badge
+              BadgeImageType: com.workbuddy.bindrive.icon-decoration.badge.warning
+              Label:
+                NSStringFormat: 同步遇到问题
+    entitlements:
+      path: Configuration/FileProvider.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.application-groups:
+          - "$(BINDRIVE_APP_GROUP)"
+        keychain-access-groups:
+          - "$(AppIdentifierPrefix)$(BINDRIVE_KEYCHAIN_GROUP)"
+        com.apple.security.network.client: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "com.workbuddy.bindrive$(BINDRIVE_ID_SUFFIX).fileprovider.v2"
+        SKIP_INSTALL: YES
+
+  BinDrive:
+    type: application
+    platform: macOS
+    sources:
+      - Sources/MenuBarApp/BinDriveApp.swift
+      - Sources/MenuBarApp/BinDriveLaunch.swift
+      - Sources/MenuBarApp/AppCLI.swift
+      - Sources/MenuBarApp/NASConflictRecoveryCLI.swift
+      - Sources/MenuBarApp/MenuBarSyncStatus.swift
+      - Sources/MenuBarApp/NASAppModel.swift
+      - Sources/MenuBarApp/NASLocalUploadRuntime.swift
+      - Sources/MenuBarApp/NASRebuildImportScheduler.swift
+      - Sources/MenuBarApp/NASOnboardingModel.swift
+      - Sources/MenuBarApp/NASOnboardingView.swift
+      - Sources/MenuBarApp/TailscaleRecoveryPolicy.swift
+      - Sources/MenuBarApp/NASMenuContentView.swift
+      - Sources/MenuBarApp/MobilePairingQRView.swift
+      - Sources/MenuBarApp/MobilePairingServer.swift
+      - Sources/MenuBarApp/PairingProtocol.swift
+      - Sources/MenuBarApp/MaterializedSetReader.swift
+      - Sources/MenuBarApp/PinnedFileMaterializer.swift
+      - Sources/MenuBarApp/EvictionCompletionVerifier.swift
+      - Sources/MenuBarApp/InputMethodSwitching.swift
+      - Sources/MenuBarApp/MenuBarIconHiding.swift
+      - Sources/MenuBarApp/MenuBarLayoutTopology.swift
+      - Sources/MenuBarApp/MenuBarLayoutLifecycle.swift
+      - Sources/MenuBarApp/MenuBarWindowBridge.swift
+      - Sources/MenuBarApp/MenuBarEventLoop.swift
+      - Sources/MenuBarApp/MenuBarEventRelay.swift
+      - Sources/MenuBarApp/MenuBarPointerLease.swift
+      - Sources/MenuBarApp/MenuBarMoveExecutor.swift
+      - Sources/MenuBarApp/MenuBarRecoveryPlan.swift
+      - Sources/MenuBarApp/ScrollOptimization.swift
+      - Sources/MenuBarApp/TimeMachineManagement.swift
+      - Sources/MenuBarApp/MenuTabVisibilityStore.swift
+      - Sources/MenuBarApp/AgentInterface.swift
+      - Sources/MenuBarApp/UpdateChecking.swift
+      - Sources/MenuBarApp/Search
+      - Sources/MenuBarApp/Home
+      - Sources/MenuBarApp/Licensing
+      - path: Resources/Assets.xcassets
+        buildPhase: resources
+      - path: Resources/FileProvider
+        buildPhase: resources
+      - path: Resources/CustomSearchGuide.md
+        buildPhase: resources
+      - path: Resources/License.txt
+        buildPhase: resources
+      - path: Resources/ThirdPartyNotices.txt
+        buildPhase: resources
+    dependencies:
+      - target: BinDriveCore
+      - target: BinDriveAuth
+      - target: BinDriveFileProvider
+        embed: true
+      - framework: vendor/Sparkle.framework
+        embed: true
+      - sdk: Carbon.framework
+      - sdk: Security.framework
+    info:
+      path: Configuration/App-Info.plist
+      properties:
+        CFBundleDisplayName: "$(BINDRIVE_DISPLAY_NAME)"
+        NSLocalNetworkUsageDescription: "BinDrive 需要访问局域网内的 NAS，以便在公司或家庭网络下直连同步，不必经过公网。"
+        CFBundleURLTypes:
+          - CFBundleURLName: "com.workbuddy.bindrive.activation$(BINDRIVE_ID_SUFFIX)"
+            CFBundleURLSchemes: ["$(BINDRIVE_URL_SCHEME)"]
+        LSApplicationCategoryType: public.app-category.utilities
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: com.workbuddy.bindrive.icon-decoration.badge.local
+            UTTypeConformsTo: [com.apple.icon-decoration.badge]
+            UTTypeDescription: 已下载到本机
+            UTTypeGlyphName: BinDriveLocalBadge
+            UTTypeIconFile: BinDriveLocalBadge.icns
+          - UTTypeIdentifier: com.workbuddy.bindrive.icon-decoration.badge.syncing
+            UTTypeConformsTo: [com.apple.icon-decoration.badge]
+            UTTypeDescription: 正在同步
+            UTTypeGlyphName: BinDriveSyncingBadge
+            UTTypeIconFile: BinDriveSyncingBadge.icns
+          - UTTypeIdentifier: com.workbuddy.bindrive.icon-decoration.badge.warning
+            UTTypeConformsTo: [com.apple.icon-decoration.badge]
+            UTTypeDescription: 同步遇到问题
+            UTTypeGlyphName: BinDriveWarningBadge
+            UTTypeIconFile: BinDriveWarningBadge.icns
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        # Sparkle 自动更新。私钥在本机登录钥匙串（Sparkle EdDSA），公钥见下；
+        # appcast 由 scripts/package-release.sh 生成并上传到官网。
+        SUFeedURL: "https://example.com/bindrive/appcast.xml"
+        SUPublicEDKey: "YOUR_SPARKLE_PUBLIC_ED_KEY"
+        SUScheduledCheckInterval: 86400
+        LSUIElement: true
+        NSHumanReadableCopyright: "Copyright © 2026 WorkBuddy"
+    entitlements:
+      path: Configuration/App.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - "$(BINDRIVE_APP_GROUP)"
+        keychain-access-groups:
+          - "$(AppIdentifierPrefix)$(BINDRIVE_KEYCHAIN_GROUP)"
+        com.apple.security.network.client: true
+        com.apple.security.network.server: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "com.workbuddy.bindrive$(BINDRIVE_ID_SUFFIX)"
+        PRODUCT_NAME: BinDrive
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        FRAMEWORK_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/vendor
+    postBuildScripts:
+      - name: Embed signed network helpers
+        script: |
+          set -euo pipefail
+          helper_directory="${TARGET_BUILD_DIR}/${CONTENTS_FOLDER_PATH}/Helpers"
+          mkdir -p "${helper_directory}"
+          for helper_name in bindrive-tsnet; do
+            helper_source="${SRCROOT}/Resources/${helper_name}"
+            helper_destination="${helper_directory}/${helper_name}"
+            ditto "${helper_source}" "${helper_destination}"
+            chmod 0755 "${helper_destination}"
+            if [[ "${CODE_SIGNING_ALLOWED:-YES}" != "NO" && -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]]; then
+              sign_options=(--force)
+              if [[ "${ENABLE_HARDENED_RUNTIME:-NO}" == "YES" ]]; then
+                sign_options+=(--options runtime)
+              fi
+              codesign "${sign_options[@]}" --sign "${EXPANDED_CODE_SIGN_IDENTITY}" "${helper_destination}"
+            fi
+          done
+
+  BinDriveCoreTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - Tests/SharedCoreTests
+      - Sources/FileProviderExtension
+    dependencies:
+      - target: BinDriveCore
+      - target: BinDriveAuth
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.workbuddy.bindrive.core-tests
+        GENERATE_INFOPLIST_FILE: YES
+
+  BinDriveAuthTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - Tests/AuthenticationTests
+    dependencies:
+      - target: BinDriveAuth
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.workbuddy.bindrive.auth-tests
+        GENERATE_INFOPLIST_FILE: YES
+
+  BinDriveAppTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - Tests/MenuBarAppTests
+    dependencies:
+      - target: BinDrive
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.workbuddy.bindrive.app-tests
+        GENERATE_INFOPLIST_FILE: YES
+        FRAMEWORK_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/vendor
+
+schemes:
+  BinDrive:
+    build:
+      targets:
+        BinDrive: all
+        BinDriveFileProvider: all
+        BinDriveCore: all
+        BinDriveAuth: all
+
+  BinDriveTests:
+    build:
+      targets:
+        BinDriveCore: all
+        BinDriveAuth: all
+        BinDriveCoreTests: [test]
+        BinDriveAuthTests: [test]
+        BinDriveAppTests: [test]
+    test:
+      targets:
+        - BinDriveCoreTests
+        - BinDriveAuthTests
+        - BinDriveAppTests
