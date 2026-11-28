@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"tailscale.com/ipn/ipnstate"
 )
 
 func TestReplaceTargetPort(t *testing.T) {
@@ -307,5 +309,46 @@ func TestConfigureProxyEnvironment(t *testing.T) {
 		if _, err := configureProxyEnvironment(bad); err == nil {
 			t.Fatalf("configureProxyEnvironment(%q) unexpectedly succeeded", bad)
 		}
+	}
+}
+
+func TestPathProbeTrackerHysteresis(t *testing.T) {
+	var tracker pathProbeTracker
+	good := &ipnstate.PingResult{Endpoint: "203.0.113.10:41641", LatencySeconds: 0.055}
+
+	// Initial failure with no prior healthy path reports unreachable immediately.
+	out := tracker.observe(nil, errors.New("timeout"))
+	if out.dataPath != "unreachable" || out.nextInterval != probeRetryInterval {
+		t.Fatalf("initial failure = %+v", out)
+	}
+
+	// Healthy ping establishes baseline path and normal 20s cadence.
+	out = tracker.observe(good, nil)
+	if out.dataPath != "direct_ipv4" || out.nextInterval != probeNormalInterval || out.errText != "" {
+		t.Fatalf("healthy probe = %+v", out)
+	}
+
+	// First two transient timeouts retain last healthy path and schedule fast retry.
+	for i := 1; i <= 2; i++ {
+		out = tracker.observe(nil, errors.New("timeout"))
+		if out.dataPath != "direct_ipv4" || out.nextInterval != probeRetryInterval || out.errText != "" {
+			t.Fatalf("transient miss %d flipped prematurely: %+v", i, out)
+		}
+	}
+
+	// Third consecutive failure confirms genuine outage and flips to unreachable.
+	out = tracker.observe(nil, errors.New("timeout"))
+	if out.dataPath != "unreachable" || out.nextInterval != probeRetryInterval || out.errText == "" {
+		t.Fatalf("3rd failure should flip unreachable: %+v", out)
+	}
+
+	// Recovery resets failure counter so a subsequent single miss is again absorbed.
+	out = tracker.observe(good, nil)
+	if out.dataPath != "direct_ipv4" || out.nextInterval != probeNormalInterval {
+		t.Fatalf("recovery probe = %+v", out)
+	}
+	out = tracker.observe(nil, errors.New("timeout"))
+	if out.dataPath != "direct_ipv4" {
+		t.Fatalf("single miss after recovery should be absorbed: %+v", out)
 	}
 }

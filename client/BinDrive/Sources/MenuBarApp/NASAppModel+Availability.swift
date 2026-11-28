@@ -247,6 +247,10 @@ extension AppModel {
                         relativePath: entry.intent.relativePath,
                         now: entry.intent.createdAt
                     )
+                    _ = try? await store.recordRemoteChangeIDs([entry.intent.itemID])
+                    if let manager = NSFileProviderManager(for: Self.nasDomain) {
+                        manager.signalEnumerator(for: .workingSet) { _ in }
+                    }
                     ReleaseIntentQueue.remove(entry.url)
                 } catch {
                     NSLog("BinDrive release intent import deferred: %@", error.localizedDescription)
@@ -295,6 +299,10 @@ extension AppModel {
         let parent: NSFileProviderItemIdentifier = file.parentID == rootID
             ? .rootContainer : .init(file.parentID ?? rootID ?? "")
         try await PolicyRefreshEviction.perform(refresh: {
+            // Publish the updated cloud-only contentPolicy to File Provider's
+            // change log before signaling; without a change entry, fileproviderd
+            // keeps the old pinned contentPolicy and rejects evictItem with -2008.
+            _ = try await store.recordRemoteChangeIDs([file.id])
             try await BoundedCallback.wait { manager.signalEnumerator(for: parent, completionHandler: $0) }
             try await BoundedCallback.wait { manager.signalEnumerator(for: .workingSet, completionHandler: $0) }
         }, evict: {
@@ -319,10 +327,17 @@ extension AppModel {
         // system jobs before an explicit open can even enter our extension.
         pinnedFileRepairTasks = (0..<1).map { _ in
             Task { [weak self] in
+                var pendingSignals: [String] = []
+                var lastSignalFlush = Date.distantPast
                 while !Task.isCancelled {
                     do {
                         guard self?.isPaused == false, self?.transportReady == true,
                               self?.materializedSnapshotReady == true else {
+                            if !pendingSignals.isEmpty, let pinStore = try? await pinStoreProvider.store() {
+                                try? await Self.signalLocalPresenceChanges(pendingSignals, store: pinStore, manager: manager)
+                                pendingSignals.removeAll()
+                                lastSignalFlush = Date()
+                            }
                             try await Task.sleep(for: .seconds(5)); continue
                         }
                         let pinStore = try await pinStoreProvider.store()
@@ -350,7 +365,12 @@ extension AppModel {
                                 try Task.checkCancellation()
                                 if let attempt = candidate.attempt,
                                    try await pinStore.recordVerifiedHydration(attempt: attempt, bytes: candidate.expectedSize) {
-                                    try await Self.signalLocalPresenceChanges([candidate.remoteID], store: pinStore, manager: manager)
+                                    pendingSignals.append(candidate.remoteID)
+                                    if pendingSignals.count >= 16 || Date().timeIntervalSince(lastSignalFlush) >= 2 {
+                                        try await Self.signalLocalPresenceChanges(pendingSignals, store: pinStore, manager: manager)
+                                        pendingSignals.removeAll()
+                                        lastSignalFlush = Date()
+                                    }
                                 }
                             } catch is CancellationError { return }
                             catch is OutstandingSystemRequestCoordinator<URL>.AdmissionError {
@@ -365,7 +385,12 @@ extension AppModel {
                                 }
                             }
                         }
-                        try await Task.sleep(for: .seconds(candidates.isEmpty ? 15 : 1))
+                        if candidates.isEmpty && !pendingSignals.isEmpty {
+                            try await Self.signalLocalPresenceChanges(pendingSignals, store: pinStore, manager: manager)
+                            pendingSignals.removeAll()
+                            lastSignalFlush = Date()
+                        }
+                        try await Task.sleep(for: candidates.isEmpty ? .seconds(15) : .milliseconds(50))
                     } catch is CancellationError { return }
                     catch {
                         self?.reportTelemetryFailure(error, source: "本地保留补下载")
@@ -433,6 +458,20 @@ extension AppModel {
                         // need not compete with uploads every verification tick.
                         if Date().timeIntervalSince(lastActivityMaintenance) >= 60 {
                             try await store.reconcileActivityState()
+                            if let runtime = self?.localUploadRuntime {
+                                let activities = try await store.recentNamespaceActivities(limit: 50)
+                                let prefix = "kernel:"
+                                let failedDeleteIDs = activities
+                                    .filter { $0.kind == .delete && $0.status == .failed && $0.id.hasPrefix(prefix) }
+                                    .map { String($0.id.dropFirst(prefix.count)) }
+                                if !failedDeleteIDs.isEmpty,
+                                   let archived = try? await runtime.archivedOperationIDs(failedDeleteIDs),
+                                   !archived.isEmpty {
+                                    for opID in archived {
+                                        try? await store.cancelNamespaceActivity(id: prefix + opID, note: "已按要求保留目录")
+                                    }
+                                }
+                            }
                             lastActivityMaintenance = Date()
                         }
                         try await self?.verifyRecentLocalPresence(store: store, manager: manager)
@@ -970,8 +1009,8 @@ extension AppModel {
                         ), readOnly: true)
                     }
                     guard let store else { continue }
-                    let downloads = try await store.recentTransfers(direction: .download, limit: 30)
-                    let uploads = try await store.recentTransfers(direction: .upload, limit: 30)
+                    let downloads = try await store.recentTransfers(direction: .download, limit: 30, reconcileRetiredStatus: true)
+                    let uploads = try await store.recentTransfers(direction: .upload, limit: 30, reconcileRetiredStatus: true)
                     let current = try await store.transfersForFileProviderBadges(includeCompleted: false)
                     self?.currentTransfers = current
                     var summary = try await store.pendingTransferSummary()

@@ -359,6 +359,25 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                      request: request, completionHandler: completionHandler)
     }
 
+    private static func openKernelSessionForDownload(
+        store: MetadataStore,
+        scopeID: String
+    ) async throws -> NASKernelSession {
+        let retryDelays: [Duration] = [.milliseconds(500), .milliseconds(1_500)]
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            do {
+                return try await NASKernelSession.open(catalog: store, scopeID: scopeID, role: .nativeCallback)
+            } catch NASServiceError.retry where attempt < retryDelays.count {
+                let delay = retryDelays[attempt]
+                attempt += 1
+                NSLog("BinDrive kernel session open transient retry=%d", attempt)
+                try await Task.sleep(for: delay)
+            }
+        }
+    }
+
     private func fetchContent(
         for itemIdentifier: NSFileProviderItemIdentifier,
         version requestedVersion: NSFileProviderItemVersion?,
@@ -421,7 +440,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     let root = try await localGenerationRoot()
                     let scoped = root.startAccessingSecurityScopedResource()
                     defer { if scoped { root.stopAccessingSecurityScopedResource() } }
-                    let kernel = try await NASKernelSession.open(catalog: store, scopeID: nasService.newFileScopeID, role: .nativeCallback)
+                    let kernel = try await Self.openKernelSessionForDownload(store: store, scopeID: nasService.newFileScopeID)
                     openedKernelSession = kernel
                     let verified = try await kernel.prepareNamespaceObject(nativeID: indexedRecord.id, root: root)
                     await signalTransferState(for: verified)
@@ -534,7 +553,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     if let existing = openedKernelSession {
                         kernel = existing
                     } else {
-                        kernel = try await NASKernelSession.open(catalog: store, scopeID: nasService.newFileScopeID, role: .nativeCallback)
+                        kernel = try await Self.openKernelSessionForDownload(store: store, scopeID: nasService.newFileScopeID)
                     }
                     kernelDownload = try await NASContentDownloadAdmission.$foreground.withValue(
                         DownloadRequestSource.isForeground(isSystem: request.isSystemRequest,

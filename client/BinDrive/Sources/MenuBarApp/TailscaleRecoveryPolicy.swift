@@ -60,6 +60,6 @@ struct TailscaleRecoveryPolicy {
     private func probeIsCurrent(_ value: String) -> Bool {
         let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         guard let date = f.date(from: value) ?? ISO8601DateFormatter().date(from: value) else { return false }
-        return (-5...40).contains(Date().timeIntervalSince(date))
+        return (-5...75).contains(Date().timeIntervalSince(date))
     }
 }

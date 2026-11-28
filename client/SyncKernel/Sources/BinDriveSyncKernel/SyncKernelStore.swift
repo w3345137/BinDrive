@@ -432,6 +432,16 @@ public actor SyncKernelStore {
         return Set(rows.compactMap { $0[0] })
     }
 
+    public func archivedOperationIDs(_ candidates: [String]) throws -> Set<String> {
+        guard !candidates.isEmpty else { return [] }
+        let slots = Array(repeating: "?", count: candidates.count).joined(separator: ",")
+        let rows = try db.rows(
+            "SELECT id FROM operations WHERE id IN (\(slots)) AND state = 'archived'",
+            candidates.map(SQLValue.text)
+        )
+        return Set(rows.compactMap { $0[0] })
+    }
+
     /// Only a scheduling decision: keep dependent receipts in their inbox until
     /// the durable deletion hold is released. Follow catalog IDs, never names.
     public func objectsUnderHeldDeletion(_ ids: [String]) throws -> Set<String> {

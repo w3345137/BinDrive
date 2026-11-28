@@ -17,6 +17,53 @@ final class RecoveryRegressionTests: XCTestCase {
         XCTAssertEqual(second, 0)
     }
 
+    func testUnpinningRetiresObsoleteKeepDownloadedFailurePresentation() async throws {
+        let (dir, store) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try await store.setUserAvailabilityPolicy(itemIDs: ["victim"], policy: .keepDownloaded)
+        let failed = try await store.startTransfer(direction: .download, relativePath: "victim", totalBytes: 12, requestSource: .keepDownloaded)
+        try await store.failTransfer(id: failed, error: "内核指定版本下载失败：未能完成操作。（kCFErrorDomainCFNetwork错误310。）")
+        let before = try await store.pendingTransferSummary()
+        XCTAssertEqual(before.failedFiles, 1)
+        try await store.setUserAvailabilityPolicy(itemIDs: ["victim"], policy: .cloudOnly)
+        let after = try await store.pendingTransferSummary()
+        XCTAssertEqual(after.failedFiles, 0)
+        let badges = try await store.transfersForFileProviderBadges(includeCompleted: false)
+        XCTAssertTrue(badges.isEmpty)
+        let history = try await store.recentTransfers(direction: .download, limit: 10)
+        XCTAssertTrue(history.contains { $0.id == failed && $0.status == .failed })
+        let dashboard = try await store.recentTransfers(direction: .download, limit: 10, reconcileRetiredStatus: true)
+        XCTAssertTrue(dashboard.contains { $0.id == failed && $0.status == .cancelled && $0.errorMessage == nil })
+    }
+
+    func testRetriedQueueReleaseConvergesPriorFailedActivityAndClearsOldIssues() async throws {
+        let (dir, store) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let item = RemoteDriveItem(id: "nas-release-victim", parentID: "nas-root", name: "victim2", relativePath: "victim2",
+            isFolder: false, isRoot: false, isDeleted: false, size: 12, modifiedAt: nil, eTag: "v1", cTag: "v1", quickXorHash: nil)
+        _ = try await store.applyNASCreation(item)
+        let firstToken = try await store.queueReleaseAfterUpload(itemID: item.id, relativePath: item.relativePath, now: Date(timeIntervalSince1970: 1_000))
+        _ = try await store.releaseSpaceBatch(itemID: item.id)
+        let issue = ReleaseIssue(actionID: item.id, itemID: item.id, token: firstToken, relativePath: item.relativePath,
+            reason: .systemNotEvictable, errorDomain: "NSFileProviderErrorDomain", errorCode: -2008, detail: "cannot evict")
+        _ = try await store.recordReleaseIssue(issue)
+        try await store.finishReleaseSpaceAction(itemID: item.id, token: firstToken, failureCount: 1)
+        let failedActivity = try await store.recentNamespaceActivities(limit: 10).first { $0.id == "release:" + item.id }
+        XCTAssertEqual(failedActivity?.status, .failed)
+        XCTAssertEqual(failedActivity?.releaseIssues.count, 1)
+
+        let secondToken = try await store.queueReleaseAfterUpload(itemID: item.id, relativePath: item.relativePath, now: Date(timeIntervalSince1970: 2_000))
+        let activeActivity = try await store.recentNamespaceActivities(limit: 10).first { $0.id == "release:" + item.id }
+        XCTAssertEqual(activeActivity?.status, .active)
+        XCTAssertTrue(activeActivity?.releaseIssues.isEmpty == true)
+
+        try await store.finishReleaseSpaceAction(itemID: item.id, token: secondToken, failureCount: 0)
+        let doneActivity = try await store.recentNamespaceActivities(limit: 10).first { $0.id == "release:" + item.id }
+        XCTAssertEqual(doneActivity?.status, .completed)
+        XCTAssertNil(doneActivity?.errorMessage)
+        XCTAssertTrue(doneActivity?.releaseIssues.isEmpty == true)
+    }
+
     func testServiceNativeCreationKeepsRequestAndCatalogIdentityStable() async throws {
         let (dir,store)=try await fixture();defer{try? FileManager.default.removeItem(at:dir)}
         let created=item("service-new")

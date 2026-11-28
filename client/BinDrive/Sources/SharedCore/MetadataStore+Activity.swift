@@ -218,9 +218,22 @@ extension MetadataStore {
         return (upload, download)
     }
 
-    public func recentTransfers(direction: TransferDirection, limit: Int) throws -> [TransferRecord] {
+    public func recentTransfers(
+        direction: TransferDirection,
+        limit: Int,
+        reconcileRetiredStatus: Bool = false
+    ) throws -> [TransferRecord] {
         guard limit > 0 else { return [] }
         if !isReadOnly { try reconcileInterruptedTransfers() }
+        let statusProjection = reconcileRetiredStatus
+            ? "CASE WHEN ranked.status = 'failed' AND current.status = 'cancelled' THEN 'cancelled' ELSE ranked.status END"
+            : "ranked.status"
+        let errorProjection = reconcileRetiredStatus
+            ? "CASE WHEN ranked.status = 'failed' AND current.status = 'cancelled' THEN NULL ELSE ranked.error_message END"
+            : "ranked.error_message"
+        let currentJoin = reconcileRetiredStatus
+            ? "LEFT JOIN transfer_current current ON current.id = ranked.id"
+            : ""
         let statement = try prepare(
             """
             WITH ranked AS (
@@ -233,12 +246,13 @@ extension MetadataStore {
                   FROM transfer_history
                  WHERE direction = ?
             )
-            SELECT id, direction, relative_path, total_bytes, transferred_bytes,
-                   status, started_at, updated_at, completed_at, error_message,
+            SELECT ranked.id, ranked.direction, ranked.relative_path, ranked.total_bytes, ranked.transferred_bytes,
+                   \(statusProjection), ranked.started_at, ranked.updated_at, ranked.completed_at, \(errorProjection),
                    (SELECT source FROM transfer_request_context WHERE transfer_id=ranked.id)
               FROM ranked
-             WHERE path_rank = 1
-             ORDER BY (status='active') DESC, updated_at DESC, started_at DESC
+              \(currentJoin)
+             WHERE ranked.path_rank = 1
+             ORDER BY (ranked.status='active') DESC, ranked.updated_at DESC, ranked.started_at DESC
              LIMIT ?
             """
         )
@@ -386,6 +400,22 @@ extension MetadataStore {
         try stepDone(statement)
     }
 
+    public func cancelNamespaceActivity(id: String, note: String? = nil, now: Date = Date()) throws {
+        let statement = try prepare(
+            """
+            UPDATE namespace_activity_history
+               SET status = 'cancelled', updated_at = ?, completed_at = ?, error_message = ?
+             WHERE id = ? AND status IN ('active', 'failed')
+            """
+        )
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_double(statement, 1, now.timeIntervalSince1970)
+        sqlite3_bind_double(statement, 2, now.timeIntervalSince1970)
+        bind(note.map { String($0.prefix(500)) }, to: 3, in: statement)
+        bind(id, to: 4, in: statement)
+        try stepDone(statement)
+    }
+
     public func recentNamespaceActivities(limit: Int) throws -> [NamespaceActivityRecord] {
         guard limit > 0 else { return [] }
         if !isReadOnly { try maintainNamespaceActivityState() }
@@ -470,11 +500,14 @@ extension MetadataStore {
                 OR (direction='upload' AND error_message IN (
                     '发生SSL错误，无法建立到该服务器的安全连接。',
                     'An SSL error has occurred and a secure connection to the server cannot be made.'))
-                OR (direction='download' AND error_message LIKE '下载前版本校验失败：%'
+                OR (direction='download' AND (error_message LIKE '下载前版本校验失败：%' OR error_message LIKE '内核指定版本下载失败：%')
                AND (error_message LIKE '%无法连接服务器%'
                  OR error_message LIKE '%局域网和 Tailscale 均无法连接 NAS%'
                  OR error_message LIKE '%NAS 链路正在重建%'
+                 OR error_message LIKE '%网络连接已中断%'
                  OR error_message LIKE '%发生SSL错误，无法建立到该服务器的安全连接%'
+                 OR error_message LIKE '%kCFErrorDomainCFNetwork%'
+                 OR error_message LIKE '%NASServiceError错误7%'
                  OR error_message LIKE '%NSURLErrorDomain错误-1001%')))
             """)
         defer { sqlite3_finalize(statement) }
@@ -490,6 +523,53 @@ extension MetadataStore {
         _ = try reconcileStalePendingUploads()
         _ = try prunePendingUploads()
         try maintainNamespaceActivityState()
+        try execute("""
+            DELETE FROM hydration_queue
+             WHERE remote_id NOT IN (
+                 SELECT id FROM remote_items WHERE is_folder = 0 AND availability_policy = 'keep_downloaded'
+             )
+            """)
+        // Retire failed keep-downloaded warnings once the item is no longer
+        // pinned; transfer_history remains intact for diagnostics.
+        try execute("""
+            UPDATE transfer_current SET status='cancelled'
+             WHERE direction='download' AND status='failed'
+               AND EXISTS (SELECT 1 FROM transfer_request_context c
+                            WHERE c.transfer_id=transfer_current.id AND c.source='keepDownloaded')
+               AND NOT EXISTS (SELECT 1 FROM remote_items i
+                                WHERE i.relative_path=transfer_current.relative_path COLLATE NOCASE
+                                  AND i.availability_policy='keep_downloaded')
+            """)
+        // Converge release presentation and prune stale release issues when
+        // the latest release_work_actions token completed with zero failures.
+        try execute("""
+            DELETE FROM release_issues
+             WHERE EXISTS (
+                 SELECT 1 FROM release_work_actions action
+                  WHERE action.action_id = release_issues.action_id
+                    AND (action.token != release_issues.token
+                         OR (action.failed = 0 AND action.waiting = 0 AND action.completed = action.total))
+             )
+            """)
+        try execute("""
+            UPDATE namespace_activity_history
+               SET status = 'completed',
+                   updated_at = strftime('%s', 'now'),
+                   completed_at = COALESCE(completed_at, strftime('%s', 'now')),
+                   error_message = NULL
+             WHERE kind = 'release_space'
+               AND status = 'failed'
+               AND substr(id, 1, 8) = 'release:'
+               AND NOT EXISTS (
+                   SELECT 1 FROM pending_release_space_actions p
+                    WHERE p.remote_id = substr(namespace_activity_history.id, 9)
+               )
+               AND EXISTS (
+                   SELECT 1 FROM release_work_actions action
+                    WHERE action.action_id = substr(namespace_activity_history.id, 9)
+                      AND action.failed = 0 AND action.waiting = 0 AND action.completed = action.total
+               )
+            """)
     }
 
     func maintainNamespaceActivityState() throws {
@@ -587,9 +667,12 @@ extension MetadataStore {
         // Foreground reads end with their caller. Keep recent failures visible; a
         // retained download continues to own its failure until it is resolved.
         let unfinished = """
-            status IN ('active','failed') AND NOT (status='failed' AND direction='download' AND updated_at < ?
-                AND EXISTS (SELECT 1 FROM transfer_request_context c WHERE c.transfer_id=transfer_current.id
-                            AND c.source IN ('fileViewer','application'))
+            status IN ('active','failed') AND NOT (status='failed' AND direction='download'
+                AND ((updated_at < ?
+                      AND EXISTS (SELECT 1 FROM transfer_request_context c WHERE c.transfer_id=transfer_current.id
+                                  AND c.source IN ('fileViewer','application')))
+                  OR EXISTS (SELECT 1 FROM transfer_request_context c WHERE c.transfer_id=transfer_current.id
+                             AND c.source='keepDownloaded'))
                 AND NOT EXISTS (SELECT 1 FROM remote_items i WHERE i.relative_path=transfer_current.relative_path COLLATE NOCASE
                                 AND i.availability_policy='keep_downloaded'))
             """

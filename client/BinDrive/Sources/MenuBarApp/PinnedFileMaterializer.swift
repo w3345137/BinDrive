@@ -55,16 +55,26 @@ final class PinnedFileMaterializer: @unchecked Sendable {
     private let coordinator = NSFileCoordinator(filePresenter: nil)
     private let url: URL
     private let expectedSize: Int64
+    private let timeoutSeconds: TimeInterval
 
-    init(url: URL, expectedSize: Int64) {
+    /// Scale timeout with file size so a stalled small file or `.pkgf`
+    /// placeholder never head-of-line blocks the pinned repair queue for 10 min.
+    static func timeoutSeconds(forExpectedSize expectedSize: Int64) -> TimeInterval {
+        let clampedBytes = Double(max(0, expectedSize))
+        return min(600, max(45, 45 + clampedBytes / (256 * 1024)))
+    }
+
+    init(url: URL, expectedSize: Int64, timeoutSeconds: TimeInterval? = nil) {
         self.url = url
         self.expectedSize = expectedSize
+        self.timeoutSeconds = timeoutSeconds ?? Self.timeoutSeconds(forExpectedSize: expectedSize)
     }
 
     @MainActor func materialize() async throws {
         defer { coordinator.cancel() }
+        let timeout = timeoutSeconds
         try await withTaskCancellationHandler {
-            try await BoundedCallback.wait(seconds: 600) { completion in
+            try await BoundedCallback.wait(seconds: timeout) { completion in
                 DispatchQueue.global(qos: .utility).async { completion(self.read()) }
             }
         } onCancel: { self.coordinator.cancel() }

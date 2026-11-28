@@ -19,6 +19,8 @@ extension AppModel {
             tailscaleConnectionMessage = "正在启动应用内连接"
             startTailscaleHelper()
         } else {
+            tailscaleLaunchTask?.cancel()
+            tailscaleLaunchTask = nil
             tailscaleMonitorTask?.cancel()
             tailscaleMonitorTask = nil
             tailscaleRestartTask?.cancel()
@@ -63,6 +65,29 @@ extension AppModel {
     }
 
     func startTailscaleHelper() {
+        guard !isQuitting, tailscaleHelperProcess?.isRunning != true, tailscaleLaunchTask == nil else { return }
+        if let systemProxy = Self.tailscaleHelperProxyArgument() {
+            tailscaleLaunchTask = Task { [weak self] in
+                let directReachable = await Self.probeDirectTailscaleControl()
+                await MainActor.run {
+                    guard let self else { return }
+                    self.tailscaleLaunchTask = nil
+                    guard !self.isQuitting, self.isRemoteAccessEnabled,
+                          self.tailscaleHelperProcess?.isRunning != true else { return }
+                    let chosenProxy = Self.resolveTailscaleHelperProxy(
+                        systemProxy: systemProxy,
+                        directControlReachable: directReachable
+                    )
+                    NSLog("BinDrive Tailscale control plane mode=%@", chosenProxy == nil ? "direct" : "system-proxy-fallback")
+                    self.launchTailscaleHelperProcess(proxy: chosenProxy)
+                }
+            }
+            return
+        }
+        launchTailscaleHelperProcess(proxy: nil)
+    }
+
+    private func launchTailscaleHelperProcess(proxy: String?) {
         guard !isQuitting, tailscaleHelperProcess?.isRunning != true else { return }
         do {
             let helper = Bundle.main.bundleURL
@@ -86,7 +111,7 @@ extension AppModel {
                 "--sync-listen", Self.helperSyncListenAddress,
                 "--parent-pid", String(ProcessInfo.processInfo.processIdentifier)
             ]
-            if let proxy = Self.tailscaleHelperProxyArgument() {
+            if let proxy {
                 process.arguments! += ["--proxy", proxy]
             }
             process.environment = Self.tailscaleHelperEnvironment()
@@ -119,7 +144,9 @@ extension AppModel {
             while !Task.isCancelled {
                 guard let self, !self.isQuitting else { return }
                 if self.tailscaleHelperProcess?.isRunning != true {
-                    self.scheduleTailscaleRestart()
+                    if self.tailscaleLaunchTask == nil {
+                        self.scheduleTailscaleRestart()
+                    }
                 } else {
                     let runtime = try? BinDriveTailscaleRuntimeStore.load()
                     if let runtime {
@@ -177,9 +204,8 @@ extension AppModel {
         return environment
     }
 
-    /// 用户在 macOS 中显式开启 HTTP/HTTPS 代理时，把代理作为显式参数传给连接组件；
-    /// 控制面与 DERP 中继经代理连通（代理地址是 loopback，不受物理接口绑定影响），
-    /// WireGuard 数据面仍绑定物理接口直连。返回 nil 表示直连。
+    /// 用户在 macOS 中显式开启 HTTP/HTTPS 代理时，解析显式代理地址；
+    /// 实际启动时优先尝试直连控制面，仅在直连不可达时再回退到此代理。
     static func tailscaleHelperProxyArgument(
         systemProxySettings: [String: Any] = (CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any]) ?? [:]
     ) -> String? {
@@ -194,4 +220,39 @@ extension AppModel {
             ?? proxyURL(enableKey: "HTTPEnable", hostKey: "HTTPProxy", portKey: "HTTPPort")
     }
 
+    /// 直连优先策略：当 Tailscale 控制面可以直连时，不绑定本机系统代理，
+    /// 避免本机代理软件切换节点或重启引发控制面掉线；仅在直连不通时自动回退系统代理。
+    static func resolveTailscaleHelperProxy(
+        systemProxy: String?,
+        directControlReachable: Bool
+    ) -> String? {
+        directControlReachable ? nil : systemProxy
+    }
+
+    static func probeDirectTailscaleControl(timeoutSeconds: TimeInterval = 2.0) async -> Bool {
+        guard let url = URL(string: "https://controlplane.tailscale.com/key?v=100") else { return false }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.httpCookieStorage = nil
+        configuration.timeoutIntervalForRequest = timeoutSeconds
+        configuration.timeoutIntervalForResource = timeoutSeconds
+        configuration.connectionProxyDictionary = [
+            "HTTPEnable": 0,
+            "HTTPSEnable": 0,
+            "SOCKSEnable": 0,
+            "ProxyAutoConfigEnable": 0,
+            "ProxyAutoDiscoveryEnable": 0
+        ]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        do {
+            let (_, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else { return false }
+            return (200...499).contains(http.statusCode)
+        } catch {
+            return false
+        }
+    }
 }

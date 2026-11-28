@@ -235,9 +235,11 @@ public struct BinDriveTailscaleRuntime: Codable, Equatable, Sendable {
 
     /// True once the helper reports a data path that can actually carry NAS
     /// traffic. The request gate stays closed until this becomes true.
+    /// Allow headroom beyond the 20s probe cadence plus slow WAN pings so one
+    /// delayed tick never causes spurious 12ms transport rejections.
     public var isReadyForTraffic: Bool {
         guard isCurrent, status == "ready" else { return false }
-        guard Self.isRecent(pathCheckedAt, maximumAge: 30) else { return false }
+        guard Self.isRecent(pathCheckedAt, maximumAge: 65) else { return false }
         return ["direct_ipv4", "direct_ipv6", "peer_relay", "derp"].contains(dataPath ?? "")
     }
 
@@ -256,7 +258,7 @@ public struct BinDriveTailscaleRuntime: Codable, Equatable, Sendable {
         if status == "authorization_required" { return "等待设备授权" }
         guard status == "ready" else { return "公网连接未就绪 · 任务等待恢复" }
         let path: String
-        if !Self.isRecent(pathCheckedAt, maximumAge: 30) {
+        if !Self.isRecent(pathCheckedAt, maximumAge: 65) {
             path = "正在验证 NAS 路径"
         } else {
             switch dataPath {

@@ -30,6 +30,9 @@ struct KernelLaneIssue: LocalizedError {
     func heldDeletionIDs(_ candidates: [String]) async throws -> Set<String> {
         try await kernelCoordinator?.heldDeletionIDs(candidates) ?? []
     }
+    func archivedOperationIDs(_ candidates: [String]) async throws -> Set<String> {
+        try await kernelCoordinator?.archivedOperationIDs(candidates) ?? []
+    }
 
     private var kernelCoordinator: NASKernelSession?
     private var rebuildImportScheduler: NASRebuildImportScheduler?

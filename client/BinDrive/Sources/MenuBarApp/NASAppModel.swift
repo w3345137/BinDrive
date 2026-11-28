@@ -319,6 +319,7 @@ final class AppModel {
     }
 
     var tailscaleHelperProcess: Process?
+    var tailscaleLaunchTask: Task<Void, Never>?
     var tailscaleMonitorTask: Task<Void, Never>?
     var tailscaleRestartTask: Task<Void, Never>?
     var nasConfigurationTask: Task<Void, Never>?
@@ -909,6 +910,7 @@ final class AppModel {
     func prepareForTermination() async {
         guard !isQuitting else { return }
         isQuitting = true
+        tailscaleLaunchTask?.cancel()
         tailscaleMonitorTask?.cancel()
         tailscaleRestartTask?.cancel()
         nasConfigurationTask?.cancel()

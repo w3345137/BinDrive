@@ -428,7 +428,8 @@ func monitorStatus(
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	lastSnapshot := time.Time{}
-	lastProbe := time.Time{}
+	var probeTracker pathProbeTracker
+	nextProbeAt := time.Time{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -479,30 +480,26 @@ func monitorStatus(
 					state.AuthURL = ""
 				}
 			})
-			if status.BackendState == "Running" && time.Since(lastProbe) >= 20*time.Second {
-				lastProbe = time.Now()
+			now := time.Now()
+			if status.BackendState == "Running" && (nextProbeAt.IsZero() || !now.Before(nextProbeAt)) {
 				ip := targetPeerIP(status, resolver.current())
 				var result *ipnstate.PingResult
 				var probeErr error
 				if ip.IsValid() {
-					probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+					probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 					result, probeErr = client.Ping(probeCtx, ip, tailcfg.PingDisco)
 					cancel()
 				} else {
 					probeErr = errors.New("NAS peer not found in current network")
 				}
+				outcome := probeTracker.observe(result, probeErr)
+				nextProbeAt = time.Now().Add(outcome.nextInterval)
 				writer.update(func(state *runtimeState) {
-					state.DataPath = pingPath(result, probeErr)
+					state.DataPath = outcome.dataPath
 					state.PathCheckedAt = time.Now().UTC().Format(time.RFC3339Nano)
-					state.LatencyMS = 0
-					state.RelayRegion = ""
-					if state.DataPath == "unreachable" {
-						state.Error = "NAS reachability probe failed; queued transfers can retry"
-					} else {
-						state.Error = ""
-						state.LatencyMS = result.LatencySeconds * 1000
-						state.RelayRegion = result.DERPRegionCode
-					}
+					state.LatencyMS = outcome.latencyMS
+					state.RelayRegion = outcome.relayRegion
+					state.Error = outcome.errText
 				})
 			}
 
@@ -852,6 +849,68 @@ func pingPath(p *ipnstate.PingResult, err error) string {
 		return "derp"
 	}
 	return "unknown"
+}
+
+const (
+	probeNormalInterval   = 20 * time.Second
+	probeRetryInterval    = 5 * time.Second
+	probeFailureThreshold = 3
+)
+
+type probeOutcome struct {
+	dataPath     string
+	latencyMS    float64
+	relayRegion  string
+	errText      string
+	nextInterval time.Duration
+}
+
+// pathProbeTracker absorbs isolated Disco ping timeouts over jittery WAN links
+// instead of flipping a live tunnel to "unreachable" for 20s on a single miss.
+// A genuine outage still flips to "unreachable" after 3 consecutive misses.
+type pathProbeTracker struct {
+	consecutiveFailures int
+	lastGoodPath        string
+	lastGoodLatencyMS   float64
+	lastGoodRelayRegion string
+}
+
+func (t *pathProbeTracker) observe(result *ipnstate.PingResult, err error) probeOutcome {
+	path := pingPath(result, err)
+	if path != "unreachable" {
+		t.consecutiveFailures = 0
+		t.lastGoodPath = path
+		t.lastGoodLatencyMS = 0
+		t.lastGoodRelayRegion = ""
+		if result != nil {
+			t.lastGoodLatencyMS = result.LatencySeconds * 1000
+			t.lastGoodRelayRegion = result.DERPRegionCode
+		}
+		return probeOutcome{
+			dataPath:     path,
+			latencyMS:    t.lastGoodLatencyMS,
+			relayRegion:  t.lastGoodRelayRegion,
+			errText:      "",
+			nextInterval: probeNormalInterval,
+		}
+	}
+	t.consecutiveFailures++
+	if t.lastGoodPath != "" && t.consecutiveFailures < probeFailureThreshold {
+		return probeOutcome{
+			dataPath:     t.lastGoodPath,
+			latencyMS:    t.lastGoodLatencyMS,
+			relayRegion:  t.lastGoodRelayRegion,
+			errText:      "",
+			nextInterval: probeRetryInterval,
+		}
+	}
+	return probeOutcome{
+		dataPath:     "unreachable",
+		latencyMS:    0,
+		relayRegion:  "",
+		errText:      "NAS reachability probe failed; queued transfers can retry",
+		nextInterval: probeRetryInterval,
+	}
 }
 
 type dialFailure struct {

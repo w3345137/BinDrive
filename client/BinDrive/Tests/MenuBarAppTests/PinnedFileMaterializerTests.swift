@@ -63,4 +63,10 @@ import BinDriveCore
             XCTFail("Size mismatch must not be acknowledged as complete")
         } catch { XCTAssertEqual(try Data(contentsOf: url), content) }
     }
+    func testTimeoutScalesWithExpectedFileSize() {
+        XCTAssertEqual(PinnedFileMaterializer.timeoutSeconds(forExpectedSize: 0), 45)
+        XCTAssertEqual(PinnedFileMaterializer.timeoutSeconds(forExpectedSize: 1_024), 45 + 1_024.0 / (256 * 1024), accuracy: 0.01)
+        XCTAssertLessThan(PinnedFileMaterializer.timeoutSeconds(forExpectedSize: 3_000_000), 60)
+        XCTAssertEqual(PinnedFileMaterializer.timeoutSeconds(forExpectedSize: 500_000_000), 600)
+    }
 }

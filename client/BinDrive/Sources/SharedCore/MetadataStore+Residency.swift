@@ -980,7 +980,7 @@ extension MetadataStore {
                 let activity = try prepare("""
                     UPDATE namespace_activity_history
                        SET status = ?, updated_at = ?, completed_at = ?, error_message = ?
-                     WHERE id = ? AND kind = 'release_space' AND status = 'active'
+                     WHERE id = ? AND kind = 'release_space' AND status IN ('active', 'failed')
                     """)
                 let now = Date().timeIntervalSince1970
                 bind(failureCount == 0 ? "completed" : "failed", to: 1, in: activity)
@@ -990,6 +990,12 @@ extension MetadataStore {
                 bind("release:" + itemID, to: 5, in: activity)
                 try stepDone(activity)
                 sqlite3_finalize(activity)
+                if failureCount == 0 {
+                    let clearIssues = try prepare("DELETE FROM release_issues WHERE action_id = ?")
+                    bind(itemID, to: 1, in: clearIssues)
+                    try stepDone(clearIssues)
+                    sqlite3_finalize(clearIssues)
+                }
             }
             try execute("COMMIT")
         } catch {
@@ -1829,32 +1835,32 @@ extension MetadataStore {
                     bind(itemID, to: 1, in: removeHydrationSubtree)
                     try stepDone(removeHydrationSubtree)
 
-                    if policy == .cloudOnly {
-                        sqlite3_reset(upsertPendingRelease)
-                        sqlite3_clear_bindings(upsertPendingRelease)
-                        bind(itemID, to: 1, in: upsertPendingRelease)
-                        sqlite3_bind_double(
-                            upsertPendingRelease,
-                            2,
-                            updatedAt.timeIntervalSince1970
+                    let retireFailedPinDownloads = try prepare("""
+                        WITH RECURSIVE subtree(id) AS (
+                            SELECT ?
+                            UNION ALL
+                            SELECT item.id FROM remote_items item JOIN subtree parent ON item.parent_id = parent.id
                         )
-                        try stepDone(upsertPendingRelease)
+                        UPDATE transfer_current SET status='cancelled'
+                         WHERE direction='download' AND status='failed'
+                           AND EXISTS (SELECT 1 FROM transfer_request_context c
+                                        WHERE c.transfer_id=transfer_current.id AND c.source='keepDownloaded')
+                           AND EXISTS (SELECT 1 FROM remote_items item JOIN subtree ON item.id = subtree.id
+                                        WHERE item.relative_path=transfer_current.relative_path COLLATE NOCASE
+                                          AND item.availability_policy != 'keep_downloaded')
+                        """)
+                    bind(itemID, to: 1, in: retireFailedPinDownloads)
+                    try stepDone(retireFailedPinDownloads)
+                    sqlite3_finalize(retireFailedPinDownloads)
 
-                        let activity = try prepare("""
-                            INSERT INTO namespace_activity_history(
-                                id, kind, relative_path, previous_path, status,
-                                started_at, updated_at, completed_at, error_message, owner_pid
-                            ) VALUES (?, 'release_space', ?, NULL, 'active', ?, ?, NULL, NULL, 0)
-                            ON CONFLICT(id) DO UPDATE SET relative_path=excluded.relative_path,
-                                status='active', started_at=excluded.started_at,
-                                updated_at=excluded.updated_at, completed_at=NULL, error_message=NULL
-                            """)
-                        bind("release:" + itemID, to: 1, in: activity)
-                        bind(relativePath, to: 2, in: activity)
-                        sqlite3_bind_double(activity, 3, updatedAt.timeIntervalSince1970)
-                        sqlite3_bind_double(activity, 4, updatedAt.timeIntervalSince1970)
-                        try stepDone(activity)
-                        sqlite3_finalize(activity)
+                    if policy == .cloudOnly {
+                        try enqueueReleaseActionInTransaction(
+                            itemID: itemID,
+                            relativePath: relativePath,
+                            recursive: recursive,
+                            exists: true,
+                            token: updatedAt.timeIntervalSince1970
+                        )
                     }
                 }
             }
@@ -1883,6 +1889,115 @@ extension MetadataStore {
             try? execute("ROLLBACK")
             throw error
         }
+    }
+
+    /// Single atomic state-transition path shared by Finder policy changes and
+    /// CLI/Quick Action release intents so both keep queues, activity history,
+    /// retired download warnings, and prior release issues strictly consistent.
+    private func enqueueReleaseActionInTransaction(
+        itemID: String,
+        relativePath: String,
+        recursive: Bool,
+        exists: Bool,
+        token: Double
+    ) throws {
+        let clearOldIssues = try prepare("DELETE FROM release_issues WHERE action_id = ? AND token != ?")
+        defer { sqlite3_finalize(clearOldIssues) }
+        bind(itemID, to: 1, in: clearOldIssues)
+        sqlite3_bind_double(clearOldIssues, 2, token)
+        try stepDone(clearOldIssues)
+
+        if exists {
+            let removeHydration = try prepare(
+                recursive
+                    ? """
+                      WITH RECURSIVE subtree(id) AS (
+                          SELECT ? UNION ALL
+                          SELECT item.id FROM remote_items item
+                           JOIN subtree parent ON item.parent_id = parent.id
+                      )
+                      DELETE FROM hydration_queue WHERE remote_id IN (
+                          SELECT item.id FROM remote_items item JOIN subtree ON item.id = subtree.id
+                           WHERE item.availability_policy != 'keep_downloaded'
+                      )
+                      """
+                    : "DELETE FROM hydration_queue WHERE remote_id = ? AND EXISTS (SELECT 1 FROM remote_items WHERE id = ? AND availability_policy != 'keep_downloaded')"
+            )
+            defer { sqlite3_finalize(removeHydration) }
+            bind(itemID, to: 1, in: removeHydration)
+            if !recursive { bind(itemID, to: 2, in: removeHydration) }
+            try stepDone(removeHydration)
+
+            if recursive {
+                let removeDiscovery = try prepare("""
+                    WITH RECURSIVE subtree(id) AS (
+                        SELECT ? UNION ALL
+                        SELECT item.id FROM remote_items item
+                         JOIN subtree parent ON item.parent_id = parent.id
+                    )
+                    DELETE FROM directory_discovery_queue WHERE remote_id IN (SELECT id FROM subtree)
+                    """)
+                defer { sqlite3_finalize(removeDiscovery) }
+                bind(itemID, to: 1, in: removeDiscovery)
+                try stepDone(removeDiscovery)
+            }
+
+            let retireFailedPinDownloads = try prepare(
+                recursive
+                    ? """
+                      WITH RECURSIVE subtree(id) AS (
+                          SELECT ? UNION ALL
+                          SELECT item.id FROM remote_items item
+                           JOIN subtree parent ON item.parent_id = parent.id
+                      )
+                      UPDATE transfer_current SET status='cancelled'
+                       WHERE direction='download' AND status='failed'
+                         AND EXISTS (SELECT 1 FROM transfer_request_context c
+                                      WHERE c.transfer_id=transfer_current.id AND c.source='keepDownloaded')
+                         AND EXISTS (SELECT 1 FROM remote_items item JOIN subtree ON item.id = subtree.id
+                                      WHERE item.relative_path=transfer_current.relative_path COLLATE NOCASE
+                                        AND item.availability_policy != 'keep_downloaded')
+                      """
+                    : """
+                      UPDATE transfer_current SET status='cancelled'
+                       WHERE direction='download' AND status='failed'
+                         AND EXISTS (SELECT 1 FROM transfer_request_context c
+                                      WHERE c.transfer_id=transfer_current.id AND c.source='keepDownloaded')
+                         AND EXISTS (SELECT 1 FROM remote_items item
+                                      WHERE item.id=? AND item.relative_path=transfer_current.relative_path COLLATE NOCASE
+                                        AND item.availability_policy != 'keep_downloaded')
+                      """
+            )
+            defer { sqlite3_finalize(retireFailedPinDownloads) }
+            bind(itemID, to: 1, in: retireFailedPinDownloads)
+            try stepDone(retireFailedPinDownloads)
+        }
+
+        let pending = try prepare("""
+            INSERT INTO pending_release_space_actions(remote_id, updated_at)
+            VALUES (?, ?)
+            ON CONFLICT(remote_id) DO UPDATE SET updated_at=excluded.updated_at
+            """)
+        defer { sqlite3_finalize(pending) }
+        bind(itemID, to: 1, in: pending)
+        sqlite3_bind_double(pending, 2, token)
+        try stepDone(pending)
+
+        let activity = try prepare("""
+            INSERT INTO namespace_activity_history(
+                id, kind, relative_path, previous_path, status,
+                started_at, updated_at, completed_at, error_message, owner_pid
+            ) VALUES (?, 'release_space', ?, NULL, 'active', ?, ?, NULL, NULL, 0)
+            ON CONFLICT(id) DO UPDATE SET relative_path=excluded.relative_path,
+                status='active', started_at=excluded.started_at,
+                updated_at=excluded.updated_at, completed_at=NULL, error_message=NULL
+            """)
+        defer { sqlite3_finalize(activity) }
+        bind("release:" + itemID, to: 1, in: activity)
+        bind(relativePath, to: 2, in: activity)
+        sqlite3_bind_double(activity, 3, token)
+        sqlite3_bind_double(activity, 4, token)
+        try stepDone(activity)
     }
 
     /// Queues a release intent for an item whose upload may still be in flight.
@@ -1952,15 +2067,13 @@ extension MetadataStore {
             bind(itemID, to: 1, in: removeKeep)
             try stepDone(removeKeep)
 
-            let pending = try prepare("""
-                INSERT INTO pending_release_space_actions(remote_id, updated_at)
-                VALUES (?, ?)
-                ON CONFLICT(remote_id) DO UPDATE SET updated_at=excluded.updated_at
-                """)
-            defer { sqlite3_finalize(pending) }
-            bind(itemID, to: 1, in: pending)
-            sqlite3_bind_double(pending, 2, token)
-            try stepDone(pending)
+            try enqueueReleaseActionInTransaction(
+                itemID: itemID,
+                relativePath: relativePath,
+                recursive: recursive,
+                exists: exists,
+                token: token
+            )
 
             let revision = (try metadataValue("change_revision").flatMap(Int.init) ?? 0) + 1
             try setMetadata("change_revision", value: String(revision))
@@ -2082,7 +2195,7 @@ extension MetadataStore {
                   -- of its own. A current pin still owns its outstanding work.
                   AND NOT (current.direction='download' AND current.status='failed'
                     AND EXISTS (SELECT 1 FROM transfer_request_context ctx WHERE ctx.transfer_id=current.id
-                                AND ctx.source IN ('fileViewer','application'))
+                                AND ctx.source IN ('fileViewer','application','keepDownloaded'))
                     AND NOT EXISTS (SELECT 1 FROM temp.pending_retained_cache pin
                                     WHERE pin.relative_path=current.relative_path COLLATE NOCASE))
                   AND NOT EXISTS (

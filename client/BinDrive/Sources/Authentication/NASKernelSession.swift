@@ -472,6 +472,10 @@ public actor NASKernelSession {
         try await ledger.heldDeletionIDs(candidates)
     }
 
+    public func archivedOperationIDs(_ candidates: [String]) async throws -> Set<String> {
+        try await ledger.archivedOperationIDs(candidates)
+    }
+
     enum WorkLane: CaseIterable, Sendable { case projections, remote, discovery, local, baselines, conflicts, provisionalObservation, provisionalBinding, provisionalLocal, provisionalRetirement, dispatch }
 
     public func start(committed: @escaping @Sendable (RemoteDriveItem) -> Void,

@@ -78,20 +78,22 @@ public actor DownloadAdmissionController {
 
     public func finish(error: Error?) {
         active = max(active - 1, 0)
-        // User cancellation says nothing about endpoint health.
-        if let error, !(error is CancellationError), (error as NSError).code != NSURLErrorCancelled {
+        // User cancellation and intentional background deferral say nothing
+        // about endpoint health and must not penalize global download backoff.
+        if let error, !(error is CancellationError), !(error is DownloadAdmissionDeferred),
+           (error as NSError).code != NSURLErrorCancelled {
             successes = 0
             failures += 1
             limit = max(limit - 1, 1)
-            interval = min(interval * 1.5, 2)
-            backoffUntil = Date().addingTimeInterval(min(pow(2, Double(min(failures, 6))) * 0.5, 30))
+            interval = min(interval * 1.5, 1.5)
+            backoffUntil = Date().addingTimeInterval(min(pow(2, Double(min(failures, 4))) * 0.5, 8))
         } else if error == nil {
             failures = 0
             successes += 1
-            if successes >= 12 {
+            if successes >= 4 {
                 successes = 0
                 limit = min(limit + 1, Self.maximumConcurrentDownloads)
-                interval = max(interval * 0.8, 0.15)
+                interval = max(interval * 0.75, 0.15)
             }
         }
         drain()

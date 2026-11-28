@@ -20,6 +20,12 @@ final class ConnectionHealthTests: XCTestCase {
     func testStaleDirectProbeIsNotPresentedAsCurrent() throws {
         let value = try runtime(updated: Date(), checked: Date().addingTimeInterval(-90))
         XCTAssertFalse(value.connectionSummary.contains("IPv6 直连"))
+        XCTAssertFalse(value.isReadyForTraffic)
+    }
+    func testProbeWithinGraceWindowRemainsReady() throws {
+        let value = try runtime(updated: Date(), checked: Date().addingTimeInterval(-45))
+        XCTAssertTrue(value.isReadyForTraffic)
+        XCTAssertTrue(value.connectionSummary.contains("IPv6 直连"))
     }
     func testUnreachablePeerCanRetryThroughRunningHelper() throws {
         let value = try runtime(updated: Date(), checked: Date(), path: "unreachable")

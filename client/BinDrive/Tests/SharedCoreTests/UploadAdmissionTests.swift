@@ -105,4 +105,14 @@ extension DownloadForegroundAdmissionTests {
         try await controller.acquire(userInitiated: false, deferBackgroundWhenBusy: true)
         await controller.finish(error: nil)
     }
+
+    func testDeferredBackgroundDoesNotTriggerEndpointBackoff() async throws {
+        let controller = DownloadAdmissionController()
+        try await controller.acquire(userInitiated: false)
+        await controller.finish(error: DownloadAdmissionDeferred())
+        let started = Date()
+        try await controller.acquire(userInitiated: true)
+        await controller.finish(error: nil)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.6)
+    }
 }

@@ -30,6 +30,24 @@ final class SigningEnvironmentTests: XCTestCase {
             "http://192.168.1.5:8080")
     }
 
+    func testResolveTailscaleHelperProxyPrefersDirectAndFallsBackToSystemProxy() {
+        XCTAssertNil(AppModel.resolveTailscaleHelperProxy(
+            systemProxy: "http://127.0.0.1:7897",
+            directControlReachable: true
+        ))
+        XCTAssertEqual(
+            AppModel.resolveTailscaleHelperProxy(
+                systemProxy: "http://127.0.0.1:7897",
+                directControlReachable: false
+            ),
+            "http://127.0.0.1:7897"
+        )
+        XCTAssertNil(AppModel.resolveTailscaleHelperProxy(
+            systemProxy: nil,
+            directControlReachable: false
+        ))
+    }
+
     func testPersonalProfileNeverCountsAsDistributionAndExpiryIsChecked() {
         let future = Date().addingTimeInterval(86400)
         XCTAssertFalse(AppModel.isDistributionProfile(["ExpirationDate": future, "LocalProvision": true, "ProvisionsAllDevices": true]))

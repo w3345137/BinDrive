@@ -30,6 +30,7 @@ extension NASKernelSession {
             }
         }
         try await ledger.keepHeldDirectory(operationID: operationID, status: status, head: head, restoredNativeID: restored)
+        try? await catalog.cancelNamespaceActivity(id: "kernel:" + operationID, note: "已按要求保留目录")
         if publishToFinder && restored == nil {
             _ = try await catalog.recordRemoteChangeIDs([item.id])
         }
