@@ -3,6 +3,36 @@ import SwiftUI
 import BinDriveAuth
 import BinDriveCore
 
+// MARK: - 莫兰迪低饱和专业色卡（全 6 页共用，自动适配浅色/深色模式）
+
+/// 莫兰迪（Morandi / Nordic Muted）低饱和色卡：
+/// 饱和度统一控制在 24%–38% 区间，保持柔和耐看的色彩区分，避免高饱和系统原色造成的视觉刺激。
+enum BinDrivePalette {
+    /// 雾霾蓝 · 主品牌色（NAS 云盘 / CPU / 搜索 / 主操作）
+    static let slateBlue = dynamic(light: (0.290, 0.420, 0.510), dark: (0.510, 0.650, 0.745))
+    /// 鼠尾草绿 · 健康就绪（在线 / 网络 / 电源 / 时间机器）
+    static let sage = dynamic(light: (0.337, 0.490, 0.408), dark: (0.525, 0.686, 0.600))
+    /// 青黛灰青 · 冷静辅助（内存 / 滚动优化 / 正文检索）
+    static let dustyTeal = dynamic(light: (0.298, 0.478, 0.490), dark: (0.494, 0.678, 0.690))
+    /// 暮色烟紫蓝 · 精致中性色（输入法 / GPU / 显示器 / 自定义适配）
+    static let mutedIndigo = dynamic(light: (0.376, 0.392, 0.537), dark: (0.576, 0.592, 0.745))
+    /// 暖陶砂金 · 温和提示（硬盘 / 暂停 / 注意告警）
+    static let warmOchre = dynamic(light: (0.659, 0.467, 0.278), dark: (0.816, 0.635, 0.447))
+    /// 干枯玫瑰红 · 克制报错（传输失败 / 连接中断）
+    static let mutedRose = dynamic(light: (0.686, 0.333, 0.333), dark: (0.835, 0.494, 0.494))
+
+    private static func dynamic(
+        light: (Double, Double, Double),
+        dark: (Double, Double, Double)
+    ) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let rgb = isDark ? dark : light
+            return NSColor(srgbRed: rgb.0, green: rgb.1, blue: rgb.2, alpha: 1)
+        })
+    }
+}
+
 // MARK: - 轻现代视觉基础组件（全 6 页共用）
 
 /// 轻现代极简卡片容器：克制半透明底面 + 0.5pt 极细描边，在浅色/深色模式下均保持清爽通透。
@@ -15,14 +45,14 @@ struct LightModernCardModifier: ViewModifier {
         content
             .background {
                 if let tint {
-                    shape.fill(tint.opacity(0.055))
+                    shape.fill(tint.opacity(0.075))
                 } else {
                     shape.fill(Color(nsColor: .controlBackgroundColor).opacity(0.56))
                 }
             }
             .overlay {
                 shape.strokeBorder(
-                    tint.map { $0.opacity(0.18) } ?? Color.primary.opacity(0.075),
+                    tint.map { $0.opacity(0.22) } ?? Color.primary.opacity(0.075),
                     lineWidth: 0.5
                 )
             }
@@ -44,19 +74,20 @@ extension View {
     }
 }
 
-/// 统一 40×40 连续圆角页头图标徽标（克制单色系，不喧宾夺主）。
+/// 统一 40×40 连续圆角页头图标徽标（莫兰迪柔和低饱和色底 + 同色系描边与图标）。
 struct LightModernHeaderIcon: View {
     let systemName: String
-    var tint: Color = .primary
+    var tint: Color = BinDrivePalette.slateBlue
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         ZStack {
-            shape.fill(Color(nsColor: .controlBackgroundColor).opacity(0.85))
-            shape.strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.5)
+            shape.fill(Color(nsColor: .controlBackgroundColor).opacity(0.72))
+            shape.fill(tint.opacity(0.12))
+            shape.strokeBorder(tint.opacity(0.24), lineWidth: 0.5)
             Image(systemName: systemName)
                 .font(.system(size: 17, weight: .medium))
-                .foregroundStyle(Color.primary.opacity(0.78))
+                .foregroundStyle(tint)
         }
         .frame(width: 40, height: 40)
     }
@@ -414,23 +445,26 @@ struct MenuContentView: View {
     }
 
     private var nasHeaderAccentColor: Color {
-        if model.phase == .error || model.syncIssueText != nil || !issueActivities.isEmpty { return .orange }
-        if model.isPaused { return .orange }
-        if !activeActivities.isEmpty { return .blue }
-        return .indigo
+        if model.phase == .error || model.syncIssueText != nil { return BinDrivePalette.mutedRose }
+        if !issueActivities.isEmpty || model.isPaused { return BinDrivePalette.warmOchre }
+        if !activeActivities.isEmpty { return BinDrivePalette.dustyTeal }
+        return BinDrivePalette.slateBlue
     }
 
     private var nasLinkDotColor: Color {
-        if model.phase == .error || model.syncIssueText != nil { return .red }
-        if !model.isNASConnectionReady || model.isPaused { return .orange }
-        if !activeActivities.isEmpty { return .blue }
-        return .green
+        if model.phase == .error || model.syncIssueText != nil { return BinDrivePalette.mutedRose }
+        if !model.isNASConnectionReady || model.isPaused { return BinDrivePalette.warmOchre }
+        if !activeActivities.isEmpty { return BinDrivePalette.slateBlue }
+        return BinDrivePalette.sage
     }
 
     private var nasHeaderSubtitle: String {
         if let message = model.availabilityActionMessage, !message.isEmpty { return message }
         if model.isPaused { return "同步已暂停" }
         let syncTitle = model.dashboardSyncStatus.title
+        if model.phase == .error || model.syncIssueText != nil {
+            return syncTitle
+        }
         if !issueActivities.isEmpty {
             return "\(syncTitle) · \(issueActivities.count) 项需关注"
         }
@@ -481,7 +515,7 @@ struct MenuContentView: View {
                 }
                 Text(nasHeaderSubtitle)
                     .font(.caption)
-                    .foregroundStyle(model.isPaused || model.availabilityActionMessage != nil ? Color.orange : Color.secondary)
+                    .foregroundStyle(model.isPaused || model.availabilityActionMessage != nil ? BinDrivePalette.warmOchre : Color.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .help(model.dashboardSyncStatus.detail)
@@ -492,6 +526,7 @@ struct MenuContentView: View {
                     Label("打开文件夹", systemImage: "folder")
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(BinDrivePalette.slateBlue)
                 .controlSize(.small)
 
                 HeaderIconButton(
@@ -517,7 +552,7 @@ struct MenuContentView: View {
 
             HeaderIconButton(
                 systemName: model.isPaused ? "play.fill" : "pause.fill",
-                tint: model.isPaused ? .orange : .secondary,
+                tint: model.isPaused ? BinDrivePalette.warmOchre : .secondary,
                 help: model.isLicenseBlocked ? "续费或激活后恢复同步" : (model.isPaused ? "继续全部同步" : "暂停上传、下载与目录维护"),
                 accessibilityLabel: model.isLicenseBlocked ? "授权到期，同步已暂停" : (model.isPaused ? "继续全部同步" : "暂停全部同步"),
                 disabled: model.isLicenseBlocked
@@ -541,7 +576,7 @@ struct MenuContentView: View {
                             Capsule()
                                 .fill(Color.primary.opacity(0.09))
                             Capsule()
-                                .fill(volume.usedFraction > 0.88 ? Color.orange : Color.primary.opacity(0.55))
+                                .fill(volume.usedFraction > 0.88 ? BinDrivePalette.warmOchre : BinDrivePalette.slateBlue)
                                 .frame(width: max(4, proxy.size.width * volume.usedFraction))
                         }
                     }
@@ -635,7 +670,7 @@ struct MenuContentView: View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.caption)
-                .foregroundStyle(.orange)
+                .foregroundStyle(BinDrivePalette.warmOchre)
             Text(nasAlertMessage)
                 .font(.caption2)
                 .foregroundStyle(.primary)
@@ -651,6 +686,7 @@ struct MenuContentView: View {
                     nasOnboarding.reauthorizeExisting()
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(BinDrivePalette.warmOchre)
                 .controlSize(.mini)
             } else if model.preservedLegacyDataPath != nil && model.syncIssueText == nil && issueActivities.isEmpty {
                 Button("查看") { model.openPreservedDirtyData() }
@@ -661,13 +697,14 @@ struct MenuContentView: View {
                     model.retryAllSyncIssues()
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(BinDrivePalette.warmOchre)
                 .controlSize(.mini)
                 .disabled(model.isPaused || model.isRetryingSync)
             }
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 7)
-        .lightModernCard(cornerRadius: 10, tint: .orange)
+        .lightModernCard(cornerRadius: 10, tint: BinDrivePalette.warmOchre)
     }
 
     private var nasAlertMessage: String {
@@ -958,17 +995,17 @@ struct MenuContentView: View {
         } label: {
             Text(label)
                 .font(.system(size: 10.5, weight: selected ? .semibold : .regular))
-                .foregroundStyle(selected ? Color.primary : Color.secondary)
+                .foregroundStyle(selected ? BinDrivePalette.slateBlue : Color.secondary)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2.5)
                 .background(
-                    selected ? Color(nsColor: .controlBackgroundColor) : Color.clear,
+                    selected ? BinDrivePalette.slateBlue.opacity(0.13) : Color.clear,
                     in: RoundedRectangle(cornerRadius: 5, style: .continuous)
                 )
                 .overlay {
                     if selected {
                         RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+                            .strokeBorder(BinDrivePalette.slateBlue.opacity(0.28), lineWidth: 0.5)
                     }
                 }
         }
@@ -980,7 +1017,7 @@ struct MenuContentView: View {
     private var inputMethodPage: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                LightModernHeaderIcon(systemName: "character.cursor.ibeam", tint: .blue)
+                LightModernHeaderIcon(systemName: "character.cursor.ibeam", tint: BinDrivePalette.mutedIndigo)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("输入法切换").font(.system(size: 14, weight: .semibold))
                     HStack(spacing: 5) {
@@ -999,6 +1036,7 @@ struct MenuContentView: View {
                     Label("立即校正", systemImage: "arrow.triangle.2.circlepath")
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(BinDrivePalette.mutedIndigo)
                 .controlSize(.small)
                 Toggle("启用输入法切换", isOn: $inputMethodModel.isEnabled)
                     .labelsHidden()
@@ -1151,7 +1189,7 @@ struct MenuContentView: View {
     private var scrollOptimizationPage: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                LightModernHeaderIcon(systemName: "computermouse.fill", tint: .teal)
+                LightModernHeaderIcon(systemName: "computermouse.fill", tint: BinDrivePalette.dustyTeal)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("滚动优化").font(.system(size: 14, weight: .semibold))
                     HStack(spacing: 5) {
@@ -1236,17 +1274,17 @@ struct MenuContentView: View {
                             } label: {
                                 Text(preset.rawValue)
                                     .font(.system(size: 10.5, weight: active ? .semibold : .regular))
-                                    .foregroundStyle(active ? Color.primary : Color.secondary)
+                                    .foregroundStyle(active ? BinDrivePalette.dustyTeal : Color.secondary)
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3)
                                     .background(
-                                        active ? Color(nsColor: .controlBackgroundColor) : Color.clear,
+                                        active ? BinDrivePalette.dustyTeal.opacity(0.13) : Color.clear,
                                         in: RoundedRectangle(cornerRadius: 5, style: .continuous)
                                     )
                                     .overlay {
                                         if active {
                                             RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+                                                .strokeBorder(BinDrivePalette.dustyTeal.opacity(0.28), lineWidth: 0.5)
                                         }
                                     }
                             }
@@ -1401,7 +1439,7 @@ struct MenuContentView: View {
         VStack(alignment: .leading, spacing: 10) {
             // 统一 40×40 页头 + 主操作上提至右上角
             HStack(spacing: 10) {
-                LightModernHeaderIcon(systemName: "externaldrive.badge.timemachine", tint: .purple)
+                LightModernHeaderIcon(systemName: "externaldrive.badge.timemachine", tint: BinDrivePalette.sage)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text("时间机器").font(.system(size: 14, weight: .semibold))
@@ -1431,6 +1469,7 @@ struct MenuContentView: View {
                         Label("立即备份", systemImage: "play.fill")
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(BinDrivePalette.sage)
                     .controlSize(.small)
                     .disabled(!timeMachineModel.canStartBackup)
                 }
@@ -1595,9 +1634,9 @@ struct MenuContentView: View {
     }
 
     private var timeMachineStatusColor: Color {
-        if timeMachineModel.status.isRunning { return .blue }
-        if timeMachineModel.destinationConnected { return .green }
-        return .orange
+        if timeMachineModel.status.isRunning { return BinDrivePalette.slateBlue }
+        if timeMachineModel.destinationConnected { return BinDrivePalette.sage }
+        return BinDrivePalette.warmOchre
     }
 
     private var timeMachineDestinationKind: String {
@@ -1787,7 +1826,7 @@ struct MenuContentView: View {
             .help("检查是否有新版本（官网分发，Sparkle 每日自动检查）")
             #endif
 
-            Button { NSWorkspace.shared.open(URL(string: "https://github.com/w3345137/BinDrive#readme")!) } label: {
+            Button { NSWorkspace.shared.open(URL(string: "https://github.com/w3345137/BinDrive/#help")!) } label: {
                 Label("帮助", systemImage: "questionmark.circle")
                     .font(.caption2)
             }
@@ -1959,13 +1998,13 @@ struct MenuContentView: View {
     }
 
     private func activityColor(_ activity: RecentActivity) -> Color {
-        if activity.isHeldForReview { return .orange }
-        if activity.isWaitingForRetry { return .orange }
-        if activity.status == .failed { return .red }
-        if activity.status == .completed { return Color.secondary.opacity(0.65) }
+        if activity.isHeldForReview { return BinDrivePalette.warmOchre }
+        if activity.isWaitingForRetry { return BinDrivePalette.warmOchre }
+        if activity.status == .failed { return BinDrivePalette.mutedRose }
+        if activity.status == .completed { return BinDrivePalette.sage.opacity(0.85) }
         switch activity {
-        case .transfer: return Color.accentColor
-        case .namespace: return Color.secondary
+        case .transfer: return BinDrivePalette.slateBlue
+        case .namespace: return BinDrivePalette.dustyTeal
         }
     }
 
@@ -2106,7 +2145,7 @@ private struct ActivityRowView: View {
                         .frame(width: 96, alignment: .trailing)
                     Text(statusText)
                         .font(.caption2.monospacedDigit())
-                        .foregroundStyle(activity.isIssue ? color : (activity.status == .active ? Color.accentColor : Color.secondary))
+                        .foregroundStyle(activity.isIssue ? color : (activity.status == .active ? BinDrivePalette.slateBlue : Color.secondary))
                         .fontWeight(activity.isIssue || activity.status == .active ? .medium : .regular)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
@@ -2117,13 +2156,13 @@ private struct ActivityRowView: View {
                     HStack(spacing: 6) {
                         Text(reason)
                             .font(.caption2)
-                            .foregroundStyle(activity.status == .failed && !activity.isWaitingForRetry && !activity.isHeldForReview ? .red : .orange)
+                            .foregroundStyle(activity.status == .failed && !activity.isWaitingForRetry && !activity.isHeldForReview ? BinDrivePalette.mutedRose : BinDrivePalette.warmOchre)
                             .lineLimit(1)
                             .truncationMode(.tail)
                         Spacer(minLength: 4)
                         Text("定位 ↗")
                             .font(.caption2.weight(.medium))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(BinDrivePalette.slateBlue)
                     }
                     .padding(.leading, 21)
                 }

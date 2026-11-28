@@ -48,8 +48,10 @@ struct MenuBarStripView: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Image(systemName: "menubar.rectangle")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(BinDrivePalette.slateBlue)
+                    .frame(width: 20, height: 20)
+                    .background(BinDrivePalette.slateBlue.opacity(0.11), in: RoundedRectangle(cornerRadius: 5.5, style: .continuous))
                 Text("菜单栏")
                     .font(.caption.weight(.semibold))
                 Text("拖动排序 · 拖到另一条改分类 · 左键/右键展开菜单")

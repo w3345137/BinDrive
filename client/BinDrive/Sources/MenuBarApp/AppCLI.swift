@@ -65,7 +65,8 @@ enum AppCLI {
         "--agent-status": 0, "--agent-nas-dashboard": 0, "--agent-set-feature": 2, "--agent-set-remote-access": 1,
         "--agent-set-remote-target": 1, "--agent-custom-search": 1,
         "--agent-set-sync-paused": 1,
-        "--reclaim-committed-captures": 1
+        "--reclaim-committed-captures": 1,
+        "--compact-databases": 1
     ]
 
     static func isValid(_ arguments: [String]) -> Bool {
@@ -235,6 +236,115 @@ enum AppCLI {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         print(String(decoding: try encoder.encode(summary), as: UTF8.self))
+    }
+
+    struct DatabaseCompactionReport: Codable {
+        let dryRun: Bool
+        let kernelBytesBefore: Int64
+        let kernelBytesAfter: Int64
+        let metadataBytesBefore: Int64
+        let metadataBytesAfter: Int64
+        let importedBaselinesPruned: Int
+        let baselineIntentsPruned: Int
+        let discoveryEventsPruned: Int
+        let stagingRowsCleared: Int
+        let rootBaselinePresent: Bool
+        let kernelIntegrity: String
+        let metadataIntegrity: String
+        let countsBefore: SyncKernelStore.BaselineCompactionCounts
+        let countsAfter: SyncKernelStore.BaselineCompactionCounts
+    }
+
+    @MainActor static func compactDatabases(mode: String) async throws {
+        let dryRun: Bool
+        switch mode {
+        case "dry-run": dryRun = true
+        case "apply": dryRun = false
+        default: throw KernelError.invalidInput
+        }
+        if !dryRun {
+            guard SyncPauseState.isPaused else { throw KernelError.notReady }
+        }
+        guard let configuration = try SharedNASConfigurationStore.loadConfiguration() else { throw NASServiceError.invalidConfiguration }
+        let scope = kernelPairingScope() ?? configuration.localUploadScopeID
+        let permit = try SyncWriterFence.production().acquire(.kernel)
+        defer { withExtendedLifetime(permit) {} }
+
+        let metadataURL = try BinDrivePaths.metadataDatabaseURL()
+        let kernelDir = try BinDrivePaths.localUploadDirectoryURL().appendingPathComponent("Kernel", isDirectory: true)
+        let kernelURL = kernelDir.appendingPathComponent("kernel.sqlite")
+
+        func sqliteTotalBytes(_ url: URL) -> Int64 {
+            let fm = FileManager.default
+            let paths = [url.path, url.path + "-wal", url.path + "-shm"]
+            return paths.reduce(Int64(0)) { acc, p in
+                let size = (try? fm.attributesOfItem(atPath: p)[.size] as? NSNumber)?.int64Value ?? 0
+                return acc + size
+            }
+        }
+
+        let catalog = try await MetadataStore.open(databaseURL: metadataURL, readOnly: dryRun)
+        guard let owner = try await catalog.kernelCatalogOwner(), owner.scopeID == scope,
+              owner.domainID == BinDrivePaths.nasDomainIdentifier else { throw KernelCatalogError.wrongOwner }
+        let ledger = try SyncKernelStore(url: kernelURL, scopeID: scope, domainID: owner.domainID)
+        guard await ledger.ledgerID == owner.ledgerID else { throw KernelCatalogError.wrongOwner }
+
+        let kernelBefore = sqliteTotalBytes(kernelURL)
+        let metadataBefore = sqliteTotalBytes(metadataURL)
+        let countsBefore = try await ledger.baselineCompactionCounts()
+        let stagingBefore = try await catalog.stagingItemCount()
+
+        var importedPruned = 0
+        var intentsPruned = 0
+        var discoveryPruned = 0
+        var stagingCleared = 0
+        var kernelIntegrity = "skipped"
+        var metadataIntegrity = "skipped"
+
+        if !dryRun {
+            for _ in 0..<200 {
+                let batch = try await ledger.pruneSettledBaselines(batchLimit: 20_000)
+                importedPruned += batch.importedPruned
+                intentsPruned += batch.intentsPruned
+                if batch.importedPruned == 0 && batch.intentsPruned == 0 { break }
+            }
+            if let pairing = try NASServicePairingStore.load(scopeID: scope) {
+                for _ in 0..<200 {
+                    let pruned = try await ledger.pruneSettledDiscoveryHistory(
+                        clientID: pairing.profile.clientID, keepRecent: 2_000, batchLimit: 5_000
+                    )
+                    discoveryPruned += pruned
+                    if pruned == 0 { break }
+                }
+            }
+            kernelIntegrity = try await ledger.vacuumAndVerify()
+            stagingCleared = try await catalog.clearIdleStaging()
+            metadataIntegrity = try await catalog.vacuumAndVerify()
+        }
+
+        let countsAfter = try await ledger.baselineCompactionCounts()
+        let kernelAfter = sqliteTotalBytes(kernelURL)
+        let metadataAfter = sqliteTotalBytes(metadataURL)
+
+        let report = DatabaseCompactionReport(
+            dryRun: dryRun,
+            kernelBytesBefore: kernelBefore,
+            kernelBytesAfter: kernelAfter,
+            metadataBytesBefore: metadataBefore,
+            metadataBytesAfter: metadataAfter,
+            importedBaselinesPruned: dryRun ? countsBefore.importedBaselinesPrunable : importedPruned,
+            baselineIntentsPruned: dryRun ? countsBefore.baselineIntentsPrunable : intentsPruned,
+            discoveryEventsPruned: discoveryPruned,
+            stagingRowsCleared: dryRun ? stagingBefore : stagingCleared,
+            rootBaselinePresent: countsAfter.rootBaselinePresent,
+            kernelIntegrity: kernelIntegrity,
+            metadataIntegrity: metadataIntegrity,
+            countsBefore: countsBefore,
+            countsAfter: countsAfter
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        print(String(decoding: try encoder.encode(report), as: UTF8.self))
     }
 
     @MainActor static func pinNASRootVolume(_ volume: UUID) async throws {

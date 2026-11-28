@@ -375,8 +375,7 @@ extension SyncKernelStore {
                 guard change.action == "modify", before.client == clientID, !before.deleted,
                       old.path == path, change.relativePath != path,
                       old.kind == hint.kind, old.device == hint.device, old.inode == hint.inode,
-                      old.mtime_ns == hint.mtime_ns, old.ctime_ns == hint.ctime_ns,
-                      old.kind == "directory" || old.size == hint.size,
+                      old.kind == "directory" || (old.mtime_ns == hint.mtime_ns && old.ctime_ns == hint.ctime_ns && old.size == hint.size),
                       let identity = old.physical_id, KernelEncoding.validHash(identity),
                       let request = try boundObjectMutation(operationID: change.moveID), request.action == "move",
                       request.scope == scopeID, request.client == clientID, request.native_id == before.native_id,
@@ -386,6 +385,13 @@ extension SyncKernelStore {
                 let moved = receipt.object.observation
                 guard moved.path == change.relativePath, moved.kind == old.kind, moved.device == old.device,
                       moved.inode == old.inode, moved.physical_id == identity else { continue }
+                if old.kind == "directory" {
+                    // Adding children inside a directory advances its mtime/ctime before
+                    // rename, and rename(2) advances ctime again. Bound pre-move hints
+                    // within [old, moved] so post-move reused inodes stay rejected.
+                    guard old.mtime_ns <= hint.mtime_ns, hint.mtime_ns <= moved.mtime_ns,
+                          old.ctime_ns <= hint.ctime_ns, hint.ctime_ns <= moved.ctime_ns else { continue }
+                }
                 guard match == nil else { throw KernelError.conflict }
                 match = .init(change: change, receipt: receipt, absence: authoritativeAbsence)
             }
@@ -637,5 +643,126 @@ extension SyncKernelStore {
         guard KernelEncoding.validPath(path), NASObjectWire.token(clientID) else { throw KernelError.invalidInput }
         return try db.scalar("SELECT 1 FROM object_versions WHERE path=? AND deleted=1 AND json_extract(payload,'$.record.client')=? LIMIT 1",
                              [.text(path), .text(clientID)]) != nil
+    }
+
+    /// State-based reconciliation fallback (absent): settles a historical
+    /// discovery hint when both the local kernel ledger and a fresh NAS
+    /// ancestor proof independently agree that `path` does not exist.
+    /// Performs no deletion and never consumes an event while a live object
+    /// or active discovery import exists at `path`.
+    public func resolveDiscoveryByAbsentState(_ event: NASDirectoryDiscoveryEvent, clientID: String,
+                                              absence: NASMissingDescendantProof) throws -> Bool {
+        try event.validate()
+        let path = [event.directory, event.name].filter { !$0.isEmpty }.joined(separator: "/")
+        guard !path.isEmpty else { return false }
+        let key: [SQLValue] = [.text(clientID), .integer(event.sequence)]
+        return try db.transaction {
+            guard let row = try db.rows("SELECT payload,admitted FROM discovery_inbox WHERE client=? AND sequence=?", key).first,
+                  row[0] == (try KernelEncoding.encode(event)) else { throw KernelError.conflict }
+            if row[1] == "1" {
+                return try db.scalar("SELECT kind FROM discovery_resolutions WHERE client=? AND sequence=?", key) == "state-absent"
+            }
+            guard row[1] == "0" else { throw KernelError.schemaMismatch }
+            guard try db.scalar("SELECT 1 FROM discovery_imports WHERE client=? AND sequence=?", key) == nil else {
+                return false
+            }
+            // requireDiscoveryAbsence verifies ancestor device/inode AND liveObjectVersion(path) == nil.
+            try requireDiscoveryAbsence(absence, path: path, clientID: clientID)
+            let proof = try KernelEncoding.encode(absence)
+            try db.execute("INSERT INTO discovery_resolutions VALUES(?,?,?,?)", key + [.text("state-absent"), .text(proof)])
+            try db.execute("UPDATE discovery_inbox SET admitted=1 WHERE client=? AND sequence=? AND admitted=0", key)
+            guard db.changes == 1 else { throw KernelError.conflict }
+            return true
+        }
+    }
+
+    /// State-based reconciliation fallback (present): settles a stale
+    /// historical discovery hint (including superseded missing/replaced-inode
+    /// hints) once a fresh live NAS observation and fresh NAS object head both
+    /// match the settled Mac kernel object record bit-for-bit.
+    public func resolveDiscoveryByConvergedState(_ event: NASDirectoryDiscoveryEvent, clientID: String,
+                                                 nativeID: String, fresh: NASObjectObservation,
+                                                 confirmedHead: NASObjectRecord) throws -> Bool {
+        try event.validate()
+        try fresh.validate()
+        let path = [event.directory, event.name].filter { !$0.isEmpty }.joined(separator: "/")
+        guard !path.isEmpty,
+              !confirmedHead.deleted,
+              confirmedHead.client == clientID,
+              confirmedHead.native_id == nativeID,
+              confirmedHead.observation.path.utf8.elementsEqual(path.utf8),
+              confirmedHead.observation.physical_id.map(KernelEncoding.validHash) == true,
+              fresh.path.utf8.elementsEqual(path.utf8),
+              fresh == confirmedHead.observation
+                || fresh.receiptFormat(of: confirmedHead.observation) == confirmedHead.observation
+                || fresh.isSameDirectoryIgnoringTimes(as: confirmedHead.observation)
+        else { return false }
+        let key: [SQLValue] = [.text(clientID), .integer(event.sequence)]
+        return try db.transaction {
+            guard let row = try db.rows("SELECT payload,admitted FROM discovery_inbox WHERE client=? AND sequence=?", key).first,
+                  row[0] == (try KernelEncoding.encode(event)) else { throw KernelError.conflict }
+            let proof = try KernelEncoding.encode(confirmedHead)
+            if row[1] == "1" {
+                return try db.rows("SELECT kind,payload FROM discovery_resolutions WHERE client=? AND sequence=?", key).first == ["state-current", proof]
+            }
+            guard row[1] == "0" else { throw KernelError.schemaMismatch }
+            guard try db.scalar("SELECT 1 FROM discovery_imports WHERE client=? AND sequence=?", key) == nil,
+                  let version = try objectVersion(nativeID),
+                  version.record == confirmedHead else { return false }
+            let state = try objectState(nativeID)
+            guard state == nil || (state!.remoteConfirmed && !state!.pendingProjection) else { return false }
+            try db.execute("INSERT INTO discovery_resolutions VALUES(?,?,?,?)", key + [.text("state-current"), .text(proof)])
+            try db.execute("UPDATE discovery_inbox SET admitted=1 WHERE client=? AND sequence=? AND admitted=0", key)
+            guard db.changes == 1 else { throw KernelError.conflict }
+            return true
+        }
+    }
+
+    /// Reclaims old admitted discovery inbox & resolution rows while keeping
+    /// the most recent `keepRecent` admitted entries and never touching any
+    /// row at or above the earliest pending (`admitted=0`) event or referenced
+    /// by `discovery_imports`.
+    @discardableResult
+    public func pruneSettledDiscoveryHistory(clientID: String, keepRecent: Int = 2_000,
+                                             batchLimit: Int = 2_000) throws -> Int {
+        guard NASObjectWire.token(clientID), keepRecent >= 0, batchLimit > 0 else {
+            throw KernelError.invalidInput
+        }
+        return try db.transaction {
+            let keepFloor: Int64
+            if keepRecent == 0 {
+                keepFloor = Int64.max
+            } else {
+                guard let raw = try db.scalar(
+                    "SELECT sequence FROM discovery_inbox WHERE client=? AND admitted=1 ORDER BY sequence DESC LIMIT 1 OFFSET ?",
+                    [.text(clientID), .integer(Int64(keepRecent - 1))]
+                ), let seq = Int64(raw) else {
+                    return 0
+                }
+                keepFloor = seq
+            }
+            let minPending = try db.scalar(
+                "SELECT MIN(sequence) FROM discovery_inbox WHERE client=? AND admitted=0",
+                [.text(clientID)]
+            ).flatMap(Int64.init) ?? Int64.max
+            let ceiling = min(keepFloor, minPending)
+            guard ceiling > 0 else { return 0 }
+            let victims = try db.rows("""
+                SELECT i.sequence FROM discovery_inbox i
+                WHERE i.client=? AND i.admitted=1 AND i.sequence < ?
+                  AND NOT EXISTS (SELECT 1 FROM discovery_imports f WHERE f.client=i.client AND f.sequence=i.sequence)
+                ORDER BY i.sequence ASC LIMIT ?
+                """, [.text(clientID), .integer(ceiling), .integer(Int64(batchLimit))])
+            guard !victims.isEmpty else { return 0 }
+            var deleted = 0
+            for row in victims {
+                guard let seq = row[0].flatMap(Int64.init) else { throw KernelError.schemaMismatch }
+                let key: [SQLValue] = [.text(clientID), .integer(seq)]
+                try db.execute("DELETE FROM discovery_resolutions WHERE client=? AND sequence=?", key)
+                try db.execute("DELETE FROM discovery_inbox WHERE client=? AND sequence=? AND admitted=1", key)
+                deleted += db.changes
+            }
+            return deleted
+        }
     }
 }

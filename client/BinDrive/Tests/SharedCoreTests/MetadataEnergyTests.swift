@@ -192,4 +192,26 @@ final class MetadataEnergyTests: XCTestCase {
         candidates = try await store.reserveDirectoryDiscoveryCandidates(limit: 1, now: now.addingTimeInterval(45))
         XCTAssertEqual(candidates.count, 1)
     }
+
+    func testCommitRefreshClearsIdleStagingAndVacuumVerifiesIntegrity() async throws {
+        let (directory, store) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // commitRefresh inside fixture() must leave remote_items_staging empty.
+        let stagingAfterCommit = try await store.stagingItemCount()
+        XCTAssertEqual(stagingAfterCommit, 0)
+        // Mutations while staging is idle must not repopulate remote_items_staging.
+        try await store.setUserAvailabilityPolicy(itemIDs: ["folder"], policy: .keepDownloaded)
+        let stagingAfterPolicy = try await store.stagingItemCount()
+        XCTAssertEqual(stagingAfterPolicy, 0)
+        // Manual staging rows (simulating legacy pre-C1 DB) are cleared by clearIdleStaging.
+        try await store.beginRefresh(copyCurrentSnapshot: true)
+        let stagingDuringRefresh = try await store.stagingItemCount()
+        XCTAssertEqual(stagingDuringRefresh, 3)
+        let cleared = try await store.clearIdleStaging()
+        XCTAssertEqual(cleared, 3)
+        let stagingAfterClear = try await store.stagingItemCount()
+        XCTAssertEqual(stagingAfterClear, 0)
+        let integrity = try await store.vacuumAndVerify()
+        XCTAssertEqual(integrity, "ok")
+    }
 }

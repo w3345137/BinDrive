@@ -57,7 +57,7 @@ struct HomePageView: View {
 
     private var liveHeader: some View {
         HStack(spacing: 6) {
-            Circle().fill(.green).frame(width: 6.5, height: 6.5)
+            Circle().fill(BinDrivePalette.sage).frame(width: 6.5, height: 6.5)
             Text("本机 · LIVE")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
@@ -66,12 +66,13 @@ struct HomePageView: View {
                     checklist.refresh(searchActive: tabVisibility.isVisible(.search))
                 } label: {
                     HStack(spacing: 3) {
-                        Image(systemName: "checkmark.shield")
+                        Image(systemName: "checkmark.shield.fill")
                             .font(.system(size: 10))
+                            .foregroundStyle(BinDrivePalette.sage)
                         Text("权限已就绪")
                             .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
-                    .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
                 .help("辅助功能、完全磁盘访问与快捷键均已就绪（点击重新检测）")
@@ -117,7 +118,7 @@ struct HomePageView: View {
     // MARK: - 六宫格
 
     private var cpuTile: some View {
-        tile(icon: "cpu", tint: .blue, title: "CPU", value: percent(model.cpuFraction)) {
+        tile(icon: "cpu", tint: BinDrivePalette.slateBlue, title: "CPU", value: percent(model.cpuFraction)) {
             ForEach(Array(padded(model.topCPUApps) { percent($0) }.enumerated()), id: \.offset) { _, row in
                 topRow(row.0, row.1)
             }
@@ -125,7 +126,7 @@ struct HomePageView: View {
     }
 
     private var gpuTile: some View {
-        tile(icon: "display", tint: .purple, title: "GPU", value: percent(model.gpuFraction)) {
+        tile(icon: "display", tint: BinDrivePalette.mutedIndigo, title: "GPU", value: percent(model.gpuFraction)) {
             topRow("芯片", model.gpuChipName ?? "—")
             topRow("状态", gpuLoadLabel)
             topRow(" ", " ")
@@ -139,7 +140,7 @@ struct HomePageView: View {
     }
 
     private var memoryTile: some View {
-        tile(icon: "memorychip", tint: .cyan, title: "内存", value: percent(model.memoryFraction)) {
+        tile(icon: "memorychip", tint: BinDrivePalette.dustyTeal, title: "内存", value: percent(model.memoryFraction)) {
             ForEach(Array(padded(model.topMemoryApps) { bytes($0) }.enumerated()), id: \.offset) { _, row in
                 topRow(row.0, row.1)
             }
@@ -147,7 +148,7 @@ struct HomePageView: View {
     }
 
     private var storageTile: some View {
-        tile(icon: "internaldrive", tint: .orange, title: "硬盘", value: percent(model.storage?.usedFraction ?? 0)) {
+        tile(icon: "internaldrive", tint: BinDrivePalette.warmOchre, title: "硬盘", value: percent(model.storage?.usedFraction ?? 0)) {
             topRow("已用", model.storage.map { bytes(Double($0.totalBytes - $0.availableBytes)) } ?? "—")
             topRow("可用", model.storage.map { bytes(Double($0.availableBytes)) } ?? "—")
             topRow("总共", model.storage.map { bytes(Double($0.totalBytes)) } ?? "—")
@@ -155,7 +156,7 @@ struct HomePageView: View {
     }
 
     private var networkTile: some View {
-        tile(icon: "wifi", tint: .green, title: "网络", value: "↓ " + rate(model.downloadBytesPerSecond)) {
+        tile(icon: "wifi", tint: BinDrivePalette.sage, title: "网络", value: "↓ " + rate(model.downloadBytesPerSecond)) {
             topRow("↑ 上传", rate(model.uploadBytesPerSecond))
             topRow("IP", model.primaryIPv4 ?? "—")
             if let first = model.topNetworkApps.first {
@@ -167,7 +168,7 @@ struct HomePageView: View {
     }
 
     private var powerTile: some View {
-        tile(icon: powerIconName, tint: .green, title: "电源", value: percent(model.power?.chargeFraction ?? 0)) {
+        tile(icon: powerIconName, tint: BinDrivePalette.sage, title: "电源", value: percent(model.power?.chargeFraction ?? 0)) {
             topRow("状态", powerStateText)
             topRow("健康度", model.power?.healthFraction.map(percent) ?? "—")
             topRow("循环 · 温度", powerCycleAndTempText)
@@ -209,7 +210,7 @@ struct HomePageView: View {
     private var displaysCard: some View {
         card {
             HStack(spacing: 8) {
-                tintedIcon("display.2", tint: .indigo)
+                tintedIcon("display.2", tint: BinDrivePalette.mutedIndigo)
                 Text("显示器").font(.caption.weight(.semibold))
                 Text(displaySummary)
                     .font(.caption)
@@ -247,11 +248,11 @@ struct HomePageView: View {
     private var setupChecklistCard: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 8) {
-                tintedIcon("checklist", tint: .orange)
+                tintedIcon("checklist", tint: BinDrivePalette.warmOchre)
                 Text("设置检查").font(.caption.weight(.semibold))
                 Text("有待处理项")
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(BinDrivePalette.warmOchre)
                 Spacer()
                 checklistRefreshButton
             }
@@ -262,7 +263,7 @@ struct HomePageView: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .lightModernCard(cornerRadius: 11, tint: .orange)
+        .lightModernCard(cornerRadius: 11, tint: BinDrivePalette.warmOchre)
     }
 
     private var checklistRefreshButton: some View {
@@ -424,9 +425,10 @@ struct HomePageView: View {
 
     private func tintedIcon(_ name: String, tint: Color) -> some View {
         Image(systemName: name)
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(.secondary)
-            .frame(width: 16, height: 16)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(tint)
+            .frame(width: 20, height: 20)
+            .background(tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 5.5, style: .continuous))
     }
 
     // MARK: - 格式化

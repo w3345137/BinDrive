@@ -293,8 +293,118 @@ public actor SyncKernelStore {
             guard old == intent else { throw KernelError.conflict }
             return
         }
-        guard try objectState(intent.request.native_id) == nil, try importedBaseline(objectID: intent.request.native_id) == nil else { throw KernelError.inFlight }
+        guard try objectState(intent.request.native_id) == nil,
+              try importedBaseline(objectID: intent.request.native_id) == nil,
+              try objectVersion(intent.request.native_id) == nil else { throw KernelError.inFlight }
         try db.execute("INSERT INTO baseline_intents VALUES(?,?)", [.text(intent.request.native_id), .text(try KernelEncoding.encode(intent))])
+    }
+
+    public struct BaselinePruneReport: Codable, Equatable, Sendable {
+        public let importedPruned: Int
+        public let intentsPruned: Int
+        public init(importedPruned: Int, intentsPruned: Int) {
+            self.importedPruned = importedPruned
+            self.intentsPruned = intentsPruned
+        }
+    }
+
+    public struct BaselineCompactionCounts: Codable, Equatable, Sendable {
+        public let importedBaselinesTotal: Int
+        public let importedBaselinesPrunable: Int
+        public let baselineIntentsTotal: Int
+        public let baselineIntentsPrunable: Int
+        public let rootBaselinePresent: Bool
+        public let objectVersionsTotal: Int
+        public let discoveryInboxTotal: Int
+        public let discoveryResolutionsTotal: Int
+    }
+
+    public func baselineCompactionCounts() throws -> BaselineCompactionCounts {
+        func count(_ sql: String) throws -> Int {
+            try db.scalar(sql).flatMap(Int.init) ?? 0
+        }
+        return BaselineCompactionCounts(
+            importedBaselinesTotal: try count("SELECT COUNT(*) FROM imported_baselines"),
+            importedBaselinesPrunable: try count("""
+                SELECT COUNT(*) FROM imported_baselines ib
+                 WHERE ib.path != ''
+                   AND EXISTS (SELECT 1 FROM object_versions v WHERE v.object_id = ib.object_id)
+                   AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.object_id = ib.object_id AND o.state != 'committed')
+                """),
+            baselineIntentsTotal: try count("SELECT COUNT(*) FROM baseline_intents"),
+            baselineIntentsPrunable: try count("""
+                SELECT COUNT(*) FROM baseline_intents bi
+                 WHERE EXISTS (SELECT 1 FROM object_versions v WHERE v.object_id = bi.object_id)
+                   AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.object_id = bi.object_id AND o.state != 'committed')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM native_payloads np
+                        WHERE np.operation_id IS NULL
+                          AND np.id IN (
+                              json_extract(bi.payload, '$.observation.protectedPayloadID'),
+                              json_extract(bi.payload, '$.observation.nativeCallbackPayloadID')
+                          )
+                   )
+                """),
+            rootBaselinePresent: try count("SELECT COUNT(*) FROM imported_baselines WHERE path = ''") > 0,
+            objectVersionsTotal: try count("SELECT COUNT(*) FROM object_versions"),
+            discoveryInboxTotal: try count("SELECT COUNT(*) FROM discovery_inbox"),
+            discoveryResolutionsTotal: try count("SELECT COUNT(*) FROM discovery_resolutions")
+        )
+    }
+
+    /// Prunes one-time historical baseline import receipts and intents whose
+    /// canonical versions are already durable in `object_versions` and have no
+    /// active operations or unbound protected payloads. Always preserves the
+    /// root baseline row (`path = ''`) required by discovery namespace proofs.
+    @discardableResult
+    public func pruneSettledBaselines(batchLimit: Int = 20_000) throws -> BaselinePruneReport {
+        guard (1...100_000).contains(batchLimit) else { throw KernelError.invalidInput }
+        return try db.transaction {
+            try db.execute("""
+                DELETE FROM imported_baselines
+                 WHERE rowid IN (
+                     SELECT ib.rowid FROM imported_baselines ib
+                      WHERE ib.path != ''
+                        AND EXISTS (SELECT 1 FROM object_versions v WHERE v.object_id = ib.object_id)
+                        AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.object_id = ib.object_id AND o.state != 'committed')
+                      LIMIT ?
+                 )
+                """, [.integer(Int64(batchLimit))])
+            let importedPruned = db.changes
+
+            try db.execute("""
+                DELETE FROM baseline_intents
+                 WHERE rowid IN (
+                     SELECT bi.rowid FROM baseline_intents bi
+                      WHERE EXISTS (SELECT 1 FROM object_versions v WHERE v.object_id = bi.object_id)
+                        AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.object_id = bi.object_id AND o.state != 'committed')
+                        AND NOT EXISTS (
+                            SELECT 1 FROM native_payloads np
+                             WHERE np.operation_id IS NULL
+                               AND np.id IN (
+                                   json_extract(bi.payload, '$.observation.protectedPayloadID'),
+                                   json_extract(bi.payload, '$.observation.nativeCallbackPayloadID')
+                               )
+                        )
+                      LIMIT ?
+                 )
+                """, [.integer(Int64(batchLimit))])
+            let intentsPruned = db.changes
+            return BaselinePruneReport(importedPruned: importedPruned, intentsPruned: intentsPruned)
+        }
+    }
+
+    /// Truncates the WAL, compacts freed pages via VACUUM, and verifies database
+    /// integrity. Intended for paused maintenance windows (e.g. `--compact-databases`).
+    @discardableResult
+    public func vacuumAndVerify() throws -> String {
+        try db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        try db.execute("VACUUM")
+        try db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        guard let result = try db.scalar("PRAGMA integrity_check"), result == "ok" else {
+            throw KernelError.schemaMismatch
+        }
+        return result
     }
 
     public func importedBaseline(objectID: String) throws -> KernelImportedBaseline? {

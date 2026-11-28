@@ -339,4 +339,71 @@ final class BaselineImportTests: XCTestCase, @unchecked Sendable {
         XCTAssertThrowsError(try normal.wireData())
     }
 
+    func testPruneSettledBaselinesPreservesRootAndInFlightAndBlocksReimport() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("kernel.sqlite")
+        let store = try SyncKernelStore(url: url, scopeID: "scope", domainID: "domain", create: true)
+
+        let root = try sample()
+        try await store.prepareBaselineImport(.init(observation: root.observation, request: root.request))
+        try await store.importBaseline(root)
+
+        func importChild(_ id: String, path: String, inode: UInt64) async throws -> (KernelBaselineIntent, String) {
+            let remote = NASObjectObservation(path: path, kind: "file", device: 1, inode: inode, size: 12,
+                mtime_ns: 100, ctime_ns: 101, sha256: String(repeating: "a", count: 64), md5: String(repeating: "b", count: 32))
+            let proof = KernelNamespaceBaselineProof(epoch: "e1", sourceSHA256: String(repeating: "c", count: 64), versionHint: "h1")
+            let obs = KernelBaselineObservation(domainID: "domain", rootIdentity: root.observation.rootIdentity, parentID: root.request.native_id,
+                local: .init(objectID: id, path: path, kind: .file, presence: .placeholder, generation: "namespace:h1"), namespaceBase: proof)
+            let req = NASBaselineImport(scope: "scope", client: "mac", decision: "d-\(id)", nativeID: id, parent: root.receipt.object.id,
+                localGeneration: obs.local.generation, localPresence: "placeholder", localSHA256: "",
+                evidenceDigest: try obs.evidenceDigest(), expected: remote)
+            let intent = KernelBaselineIntent(observation: obs, request: req)
+            let digest = try req.requestDigest()
+            let receipt = NASBaselineReceipt(decision: req.decision, request_digest: digest,
+                object: .init(id: req.remoteID, client: "mac", native_id: id, parent: req.parent,
+                    revision: digest, observation: remote, deleted: false))
+            try await store.prepareBaselineImport(intent)
+            try await store.importBaseline(.init(observation: obs, request: req, receipt: receipt))
+            return (intent, receipt.object.revision)
+        }
+
+        let (settledIntent, _) = try await importChild("settled-file", path: "settled.txt", inode: 10)
+        let (_, inflightRev) = try await importChild("inflight-file", path: "inflight.txt", inode: 11)
+        // Enqueue an uncommitted operation on inflight-file so its baseline rows are retained.
+        let pendingOp = KernelOperation(id: "op-inflight", objectID: "inflight-file", generation: "g2",
+            action: .deleteRemote, parentID: root.request.native_id, name: "inflight.txt",
+            expectedRemoteRevision: inflightRev)
+        _ = try await store.enqueue(pendingOp, requestAlias: "alias-inflight")
+
+        let before = try await store.baselineCompactionCounts()
+        XCTAssertTrue(before.rootBaselinePresent)
+        XCTAssertEqual(before.importedBaselinesTotal, 3)
+        XCTAssertEqual(before.importedBaselinesPrunable, 1)
+        XCTAssertEqual(before.baselineIntentsPrunable, 2) // root intent + settled-file intent
+
+        let report = try await store.pruneSettledBaselines(batchLimit: 100)
+        XCTAssertEqual(report.importedPruned, 1)
+        XCTAssertEqual(report.intentsPruned, 2)
+
+        // Root imported_baselines row (path='') MUST survive; inflight-file MUST survive.
+        let rootStillThere = try await store.importedBaseline(objectID: root.request.native_id)
+        XCTAssertNotNil(rootStillThere)
+        let inflightStillThere = try await store.importedBaseline(objectID: "inflight-file")
+        XCTAssertNotNil(inflightStillThere)
+        let settledGone = try await store.importedBaseline(objectID: "settled-file")
+        XCTAssertNil(settledGone)
+        // Canonical object_versions remains intact and blocks re-importing settled-file.
+        let version = try await store.objectVersion("settled-file")
+        XCTAssertNotNil(version)
+        do {
+            try await store.prepareBaselineImport(settledIntent)
+            XCTFail("Pruned baseline object still in object_versions must reject re-import")
+        } catch KernelError.inFlight {}
+
+        let integrity = try await store.vacuumAndVerify()
+        XCTAssertEqual(integrity, "ok")
+    }
+
 }

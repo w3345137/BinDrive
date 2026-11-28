@@ -63,6 +63,10 @@ targets:
       - Sources/Authentication/NASNativeIdentityInventory.swift
       - Sources/Authentication/NASKernelNativeAdapter.swift
       - Sources/Authentication/NASKernelSession.swift
+      - Sources/Authentication/NASKernelSession+Discovery.swift
+      - Sources/Authentication/NASKernelSession+RemoteSync.swift
+      - Sources/Authentication/NASKernelSession+Rebuild.swift
+      - Sources/Authentication/NASKernelSession+NativeOps.swift
       - Sources/Authentication/NASKernelLegacyCoverage.swift
       - Sources/Authentication/NASKernelBaselineImporter.swift
       - Sources/Authentication/NASKernelObjectAdapter.swift
@@ -171,6 +175,9 @@ targets:
       - Sources/MenuBarApp/NASConflictRecoveryCLI.swift
       - Sources/MenuBarApp/MenuBarSyncStatus.swift
       - Sources/MenuBarApp/NASAppModel.swift
+      - Sources/MenuBarApp/NASAppModel+SyncRuntime.swift
+      - Sources/MenuBarApp/NASAppModel+Availability.swift
+      - Sources/MenuBarApp/NASAppModel+RemoteAccess.swift
       - Sources/MenuBarApp/NASLocalUploadRuntime.swift
       - Sources/MenuBarApp/NASRebuildImportScheduler.swift
       - Sources/MenuBarApp/NASOnboardingModel.swift

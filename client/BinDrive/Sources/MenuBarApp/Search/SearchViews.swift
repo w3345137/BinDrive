@@ -229,17 +229,18 @@ struct SearchMenuPage: View {
         VStack(alignment: .leading, spacing: 10) {
             // 统一 40×40 页头
             HStack(spacing: 10) {
-                LightModernHeaderIcon(systemName: "magnifyingglass", tint: .blue)
+                LightModernHeaderIcon(systemName: "magnifyingglass", tint: BinDrivePalette.slateBlue)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("搜索与剪贴板")
                         .font(.system(size: 14, weight: .semibold))
                     Text(feature.shortcutReady ? "⌘Space 随时呼出 · 独立窗口不阻塞同步" : "⌘Space 快捷键尚未就绪")
                         .font(.caption)
-                        .foregroundStyle(feature.shortcutReady ? Color.secondary : Color.orange)
+                        .foregroundStyle(feature.shortcutReady ? Color.secondary : BinDrivePalette.warmOchre)
                 }
                 Spacer()
                 Button("打开搜索") { feature.togglePanel() }
                     .buttonStyle(.borderedProminent)
+                    .tint(BinDrivePalette.slateBlue)
                     .controlSize(.small)
             }
 
@@ -278,12 +279,14 @@ struct SearchMenuPage: View {
                 searchCapabilityCard(
                     "直接输入 · 文件名",
                     "本机应用、文件与 NAS 全量目录秒查",
-                    symbol: "doc.text.magnifyingglass"
+                    symbol: "doc.text.magnifyingglass",
+                    tint: BinDrivePalette.slateBlue
                 )
                 searchCapabilityCard(
                     "in 关键词 · 正文",
                     "本机已落盘且 Spotlight 可提取正文的文件",
-                    symbol: "text.magnifyingglass"
+                    symbol: "text.magnifyingglass",
+                    tint: BinDrivePalette.dustyTeal
                 )
             }
 
@@ -294,7 +297,7 @@ struct SearchMenuPage: View {
                     HStack(spacing: 6) {
                         Image(systemName: "folder.badge.gearshape")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(BinDrivePalette.mutedIndigo)
                         Text("自定义搜索适配")
                             .font(.caption.weight(.semibold))
                     }
@@ -316,10 +319,10 @@ struct SearchMenuPage: View {
                                 HStack(spacing: 8) {
                                     Text(provider.keyword)
                                         .font(.caption2.monospaced().weight(.semibold))
-                                        .foregroundStyle(.primary.opacity(0.8))
+                                        .foregroundStyle(BinDrivePalette.mutedIndigo)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
-                                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                        .background(BinDrivePalette.mutedIndigo.opacity(0.11), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                                     Text(provider.name)
                                         .font(.caption.weight(.medium))
                                         .lineLimit(1)
@@ -341,7 +344,7 @@ struct SearchMenuPage: View {
                 if let firstError = feature.customSearchErrors.first {
                     Label("\(feature.customSearchErrors.count) 项配置需修正：\(firstError)", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption2)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(BinDrivePalette.warmOchre)
                         .lineLimit(2)
                 }
             }
@@ -368,12 +371,12 @@ struct SearchMenuPage: View {
         return "已关闭，⌘Space 搜索面板将隐藏剪贴板栏"
     }
 
-    private func searchCapabilityCard(_ title: String, _ detail: String, symbol: String) -> some View {
+    private func searchCapabilityCard(_ title: String, _ detail: String, symbol: String, tint: Color) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
                 Image(systemName: symbol)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(tint)
                 Text(title)
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)

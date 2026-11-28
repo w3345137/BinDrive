@@ -42,10 +42,10 @@ final class RuntimeContractTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         let source = try String(
-            contentsOf: projectDirectory.appendingPathComponent("Sources/MenuBarApp/NASAppModel.swift"),
+            contentsOf: projectDirectory.appendingPathComponent("Sources/MenuBarApp/NASAppModel+RemoteAccess.swift"),
             encoding: .utf8
         )
-        let monitor = try XCTUnwrap(source.range(of: "private func monitorTailscaleRuntime()"))
+        let monitor = try XCTUnwrap(source.range(of: "func monitorTailscaleRuntime()"))
         // Build 382 replaced the single guard with a liveness branch inside the
         // loop. The invariant is unchanged: a stale ready snapshot is only read
         // after the helper process was confirmed alive.

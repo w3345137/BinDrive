@@ -459,6 +459,196 @@ final class RemoteIngressTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(current?.record, moved)
     }
 
+    func testCommittedDirectoryMoveAcceptsIntermediateChildMtimeCtimeBeforeRename() async throws {
+        let (store, _) = try store()
+        let root = try await baseline(store, id: "root", path: "", parent: nil)
+        let directory = try await baseline(store, id: "dir", path: "old", parent: root)
+        let originalVersion = try await store.objectVersion("dir")
+        let original = try XCTUnwrap(originalVersion)
+        let o = original.record.observation
+
+        // Children added inside "old" advance its mtime/ctime before the directory is renamed;
+        // rename(2) then advances ctime again while preserving the pre-rename mtime.
+        let childAddedTime = o.mtime_ns + 100
+        let renameCtime = childAddedTime + 50
+        let preRenameMissing = NASDirectoryDiscoveryEvent(
+            sequence: 1, directory: "", name: "old", kind: "missing",
+            before: NASInventoryEntry(name: "old", kind: "directory", device: o.device, inode: o.inode,
+                                      size: 4096, mtime_ns: childAddedTime, ctime_ns: childAddedTime, links: 3),
+            after: nil
+        )
+        let postRenameReused = NASDirectoryDiscoveryEvent(
+            sequence: 2, directory: "", name: "old", kind: "missing",
+            before: NASInventoryEntry(name: "old", kind: "directory", device: o.device, inode: o.inode,
+                                      size: 4096, mtime_ns: childAddedTime, ctime_ns: renameCtime + 1, links: 2),
+            after: nil
+        )
+        try await store.initializeDiscoveryCursor(clientID: "mac", sequence: 0, sourceDigest: String(repeating: "f", count: 64))
+        try await store.receiveDiscoveryChanges(.init(after: 0, next: 2, events: [preRenameMissing, postRenameReused]),
+            clientID: "mac", limit: 2)
+
+        let key = try KernelNativeChange.requestKey(nativeID: "dir", baseToken: "base", action: "modify",
+            parentID: "root", name: "new", sha256: nil)
+        let change = KernelNativeChange(id: "rename-dir", key: key, baseToken: "base", action: "modify",
+            generation: "g2", rootIdentity: "root-identity", original: original,
+            parentID: "root", name: "new", relativePath: "new", payloadID: nil)
+        try await store.prepareNativeChange(change)
+        let operation = KernelOperation(id: change.moveID, objectID: "dir", generation: "g2",
+            action: .moveRemote, parentID: "root", name: "new", expectedRemoteRevision: directory.receipt.object.revision)
+        _ = try await store.admitObjectMutation(operation, clientID: "mac", requestAlias: key,
+            context: .init(relativePath: "new", byteCount: 0, md5: nil), expectedCurrentOperationID: nil)
+        let claimed = try await store.claim(owner: "test", operationID: operation.id)
+        let bound = try await store.boundObjectMutation(operationID: operation.id)
+        let lease = try XCTUnwrap(claimed), request = try XCTUnwrap(bound), digest = try request.requestDigest()
+        let movedObs = NASObjectObservation(path: "new", kind: "directory", device: o.device, inode: o.inode,
+            size: 0, mtime_ns: childAddedTime, ctime_ns: renameCtime, sha256: "", md5: "", physical_id: o.physical_id,
+            digest_version: o.digest_version)
+        let moved = NASObjectRecord(id: original.record.id, client: original.record.client,
+            native_id: original.record.native_id, parent: original.record.parent, revision: digest,
+            observation: movedObs, deleted: false)
+        try await store.markSent(lease)
+        try await store.confirmObjectMutation(lease, receipt: .init(operation: operation.id, request_digest: digest, object: moved))
+
+        try await store.resolveDiscoveryCommittedMove(preRenameMissing, clientID: "mac")
+        do {
+            try await store.resolveDiscoveryCommittedMove(postRenameReused, clientID: "mac")
+            XCTFail("post-move reused inode must remain rejected")
+        } catch {
+            XCTAssertEqual(error as? KernelError, .notReady)
+        }
+        let pending = try await store.pendingDiscoveryChanges(clientID: "mac")
+        XCTAssertEqual(pending, [postRenameReused])
+    }
+
+    func testResolveDiscoveryByAbsentStateConvergesAbsentPathAndRejectsLiveObject() async throws {
+        let (store, _) = try store()
+        let root = try await baseline(store, id: "root", path: "", parent: nil)
+        let liveFile = try await baseline(store, id: "live-file", path: "keep.txt", parent: root, file: true)
+        let r = root.receipt.object.observation
+        let absentEvent = NASDirectoryDiscoveryEvent(
+            sequence: 1, directory: "", name: "gone.tmp", kind: "missing",
+            before: NASInventoryEntry(name: "gone.tmp", kind: "file", device: r.device, inode: 9991,
+                                      size: 12, mtime_ns: 100, ctime_ns: 100, links: 1),
+            after: nil
+        )
+        let liveEvent = NASDirectoryDiscoveryEvent(
+            sequence: 2, directory: "", name: "keep.txt", kind: "missing",
+            before: NASInventoryEntry(name: "keep.txt", kind: "file", device: liveFile.receipt.object.observation.device,
+                                      inode: liveFile.receipt.object.observation.inode,
+                                      size: 12, mtime_ns: 100, ctime_ns: 100, links: 1),
+            after: nil
+        )
+        try await store.initializeDiscoveryCursor(clientID: "mac", sequence: 0, sourceDigest: String(repeating: "a", count: 64))
+        try await store.receiveDiscoveryChanges(.init(after: 0, next: 2, events: [absentEvent, liveEvent]),
+            clientID: "mac", limit: 2)
+
+        let badAncestor = NASMissingDescendantProof(targetPath: "gone.tmp", ancestorPath: "", ancestorDevice: r.device,
+            ancestorInode: r.inode + 99, missingComponent: "gone.tmp", snapshot: String(repeating: "b", count: 64))
+        do {
+            _ = try await store.resolveDiscoveryByAbsentState(absentEvent, clientID: "mac", absence: badAncestor)
+            XCTFail("wrong ancestor inode must be rejected")
+        } catch {
+            XCTAssertEqual(error as? KernelError, .conflict)
+        }
+
+        let validAbsent = NASMissingDescendantProof(targetPath: "gone.tmp", ancestorPath: "", ancestorDevice: r.device,
+            ancestorInode: r.inode, missingComponent: "gone.tmp", snapshot: String(repeating: "b", count: 64))
+        let settled = try await store.resolveDiscoveryByAbsentState(absentEvent, clientID: "mac", absence: validAbsent)
+        XCTAssertTrue(settled)
+        // Idempotent on repeat call
+        let settledAgain = try await store.resolveDiscoveryByAbsentState(absentEvent, clientID: "mac", absence: validAbsent)
+        XCTAssertTrue(settledAgain)
+
+        // Never swallow a missing event while Mac still tracks a live object at that path
+        let liveAbsence = NASMissingDescendantProof(targetPath: "keep.txt", ancestorPath: "", ancestorDevice: r.device,
+            ancestorInode: r.inode, missingComponent: "keep.txt", snapshot: String(repeating: "b", count: 64))
+        do {
+            _ = try await store.resolveDiscoveryByAbsentState(liveEvent, clientID: "mac", absence: liveAbsence)
+            XCTFail("must never settle absent state while live object exists locally")
+        } catch {
+            XCTAssertEqual(error as? KernelError, .conflict)
+        }
+        let pending = try await store.pendingDiscoveryChanges(clientID: "mac")
+        XCTAssertEqual(pending, [liveEvent])
+    }
+
+    func testResolveDiscoveryByConvergedStateSettlesStaleHintAndRejectsMismatchedHead() async throws {
+        let (store, _) = try store()
+        let root = try await baseline(store, id: "root", path: "", parent: nil)
+        let file = try await baseline(store, id: "doc", path: "doc.txt", parent: root, file: true)
+        let head = file.receipt.object
+        let o = head.observation
+
+        // Stale missing hint from a prior replaced inode before atomic-save convergence
+        let staleMissing = NASDirectoryDiscoveryEvent(
+            sequence: 1, directory: "", name: "doc.txt", kind: "missing",
+            before: NASInventoryEntry(name: "doc.txt", kind: "file", device: o.device, inode: o.inode + 77,
+                                      size: 42, mtime_ns: o.mtime_ns - 10, ctime_ns: o.ctime_ns - 10, links: 1),
+            after: nil
+        )
+        try await store.initializeDiscoveryCursor(clientID: "mac", sequence: 0, sourceDigest: String(repeating: "c", count: 64))
+        try await store.receiveDiscoveryChanges(.init(after: 0, next: 1, events: [staleMissing]),
+            clientID: "mac", limit: 1)
+
+        // Mismatched live observation (external NAS edit) must NOT settle
+        let externallyModified = NASObjectObservation(path: o.path, kind: o.kind, device: o.device, inode: o.inode,
+            size: o.size + 1, mtime_ns: o.mtime_ns + 5, ctime_ns: o.ctime_ns + 5,
+            sha256: String(repeating: "9", count: 64), md5: String(repeating: "9", count: 32),
+            physical_id: o.physical_id, digest_version: o.digest_version)
+        let rejected = try await store.resolveDiscoveryByConvergedState(
+            staleMissing, clientID: "mac", nativeID: "doc", fresh: externallyModified, confirmedHead: head
+        )
+        XCTAssertFalse(rejected)
+
+        // Exact converged live observation settles cleanly
+        let settled = try await store.resolveDiscoveryByConvergedState(
+            staleMissing, clientID: "mac", nativeID: "doc", fresh: o, confirmedHead: head
+        )
+        XCTAssertTrue(settled)
+        let pending = try await store.pendingDiscoveryChanges(clientID: "mac")
+        XCTAssertTrue(pending.isEmpty)
+    }
+
+    func testPruneSettledDiscoveryHistoryRespectsKeepRecentAndPendingFence() async throws {
+        let (store, _) = try store()
+        let root = try await baseline(store, id: "root", path: "", parent: nil)
+        let r = root.receipt.object.observation
+        let events = (1...10).map { seq -> NASDirectoryDiscoveryEvent in
+            NASDirectoryDiscoveryEvent(
+                sequence: Int64(seq), directory: "", name: "f\(seq).tmp", kind: "missing",
+                before: NASInventoryEntry(name: "f\(seq).tmp", kind: "file", device: r.device, inode: UInt64(1000 + seq),
+                                          size: 1, mtime_ns: Int64(seq), ctime_ns: Int64(seq), links: 1),
+                after: nil
+            )
+        }
+        try await store.initializeDiscoveryCursor(clientID: "mac", sequence: 0, sourceDigest: String(repeating: "d", count: 64))
+        try await store.receiveDiscoveryChanges(.init(after: 0, next: 10, events: events), clientID: "mac", limit: 10)
+
+        // Admit 1..6 and 8..10; leave 7 pending as a fence.
+        for e in events where e.sequence != 7 {
+            let proof = NASMissingDescendantProof(targetPath: e.name, ancestorPath: "", ancestorDevice: r.device,
+                ancestorInode: r.inode, missingComponent: e.name, snapshot: String(repeating: "e", count: 64))
+            let ok = try await store.resolveDiscoveryByAbsentState(e, clientID: "mac", absence: proof)
+            XCTAssertTrue(ok)
+        }
+
+        // keepRecent=4 keeps 4 newest admitted (6,8,9,10) AND minPending=7 fences at 7 -> prunes 1..5
+        let prunedFirst = try await store.pruneSettledDiscoveryHistory(clientID: "mac", keepRecent: 4, batchLimit: 100)
+        XCTAssertEqual(prunedFirst, 5)
+        let pendingAfterFirst = try await store.pendingDiscoveryChanges(clientID: "mac")
+        XCTAssertEqual(pendingAfterFirst.map(\.sequence), [7])
+
+        // Admit 7, then prune with keepRecent=2 -> prunes 6,7,8, keeping 9,10
+        let proof7 = NASMissingDescendantProof(targetPath: "f7.tmp", ancestorPath: "", ancestorDevice: r.device,
+            ancestorInode: r.inode, missingComponent: "f7.tmp", snapshot: String(repeating: "e", count: 64))
+        let ok7 = try await store.resolveDiscoveryByAbsentState(events[6], clientID: "mac", absence: proof7)
+        XCTAssertTrue(ok7)
+        let prunedSecond = try await store.pruneSettledDiscoveryHistory(clientID: "mac", keepRecent: 2, batchLimit: 100)
+        XCTAssertEqual(prunedSecond, 3)
+        let prunedThird = try await store.pruneSettledDiscoveryHistory(clientID: "mac", keepRecent: 2, batchLimit: 100)
+        XCTAssertEqual(prunedThird, 0)
+    }
+
     func testInboxSurvivesRestartAndLocalConflictThenUsesUnifiedOutbox() async throws {
         let (store, url) = try store(); let root = try await baseline(store, id: "root", path: "", parent: nil)
         let file = try await baseline(store, id: "file", path: "file", parent: root, file: true)
