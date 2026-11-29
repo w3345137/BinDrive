@@ -1,5 +1,6 @@
 import AppKit
 import CFNetwork
+import Darwin
 @preconcurrency import FileProvider
 import Foundation
 import Observation
@@ -8,6 +9,60 @@ import BinDriveAuth
 import BinDriveCore
 import BinDriveSyncKernel
 
+/// Lightweight wakeup primitive backed by a lock so background loops can stay
+/// asleep for long idle fallback intervals while waking in <1ms on Darwin signals.
+final class AvailabilityWakeSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending = false
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    func signal() {
+        let continuation: CheckedContinuation<Void, Never>? = lock.withLock {
+            if let waiter {
+                self.waiter = nil
+                return waiter
+            }
+            pending = true
+            return nil
+        }
+        continuation?.resume()
+    }
+
+    func sleep(for duration: Duration) async throws {
+        try Task.checkCancellation()
+        let alreadyPending = lock.withLock { () -> Bool in
+            if pending { pending = false; return true }
+            return false
+        }
+        if alreadyPending { return }
+        let timeoutTask = Task {
+            do {
+                try await Task.sleep(for: duration)
+                self.signal()
+            } catch {}
+        }
+        defer { timeoutTask.cancel() }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let shouldResumeNow = lock.withLock { () -> Bool in
+                    if pending {
+                        pending = false
+                        return true
+                    }
+                    self.waiter = continuation
+                    return false
+                }
+                if shouldResumeNow {
+                    continuation.resume()
+                }
+            }
+        } onCancel: {
+            self.signal()
+        }
+        try Task.checkCancellation()
+    }
+}
+
 extension AppModel {
     /// Materializes only directories required by an explicit "keep downloaded"
     /// policy. Ordinary Finder navigation enumerates the imported NAS manifest
@@ -15,6 +70,9 @@ extension AppModel {
     func startAvailabilityActions(store: MetadataStore, service: SynologyNASService) {
         guard availabilityActionTask == nil, let manager = NSFileProviderManager(for: Self.nasDomain) else { return }
         startNASHealthMonitoring(store: store, service: service)
+        Task { [weak self] in
+            await self?.refreshPinnedBadgeMigration(store: store)
+        }
         remoteRecoveryTask = Task { [weak self] in
             while !Task.isCancelled {
                 do {
@@ -54,6 +112,9 @@ extension AppModel {
         }
         startPinnedFileRepair(manager: manager)
         keepDownloadActionTask = Task { [weak self] in
+            let wake = AvailabilityWakeSignal()
+            let darwinToken = BinDriveDarwinSignal.observe(.availabilityChanged) { wake.signal() }
+            defer { _ = darwinToken }
             while !Task.isCancelled {
                 do {
                     let pins = try await store.pendingKeepDownloadedActionIDs()
@@ -61,15 +122,24 @@ extension AppModel {
                         try Task.checkCancellation()
                         guard let token = try await store.availabilityActionToken(itemID: id, kind: "keep") else { continue }
                         do {
-                            guard let item = try await store.item(id: id), item.availabilityPolicy == .keepDownloaded else {
+                            guard let item = try await store.item(id: id),
+                                  item.availabilityPolicy == .keepDownloaded || item.availabilityPolicy == .availableEvictable else {
                                 try await store.completeKeepDownloadedAction(itemID: id, token: token); continue
                             }
+                            let requestedPolicy = item.availabilityPolicy
                             try await BoundedCallback.wait { manager.signalEnumerator(for: .workingSet, completionHandler: $0) }
                             if item.isFolder {
-                                guard try await store.availabilityWorkIsCurrent(item, actionID: id, kind: "keep", token: token) else { continue }
-                                try await BoundedCallback.wait { manager.requestDownloadForItem(withIdentifier: .init(id), completionHandler: $0) }
-                                if try await !store.completeVerifiedFolderDownload(itemID: id, token: token) {
-                                    try await store.deferKeepDownloadVerification(itemID: id, token: token)
+                                if requestedPolicy == .keepDownloaded {
+                                    guard try await store.availabilityWorkIsCurrent(item, actionID: id, kind: "keep", token: token) else { continue }
+                                    try await BoundedCallback.wait { manager.requestDownloadForItem(withIdentifier: .init(id), completionHandler: $0) }
+                                    if try await !store.completeVerifiedFolderDownload(itemID: id, token: token) {
+                                        try await store.deferKeepDownloadVerification(itemID: id, token: token)
+                                    }
+                                } else {
+                                    // One-shot "立即下载" on a folder: request temporary download
+                                    // without creating a permanent pin rule.
+                                    try await BoundedCallback.wait { manager.requestDownloadForItem(withIdentifier: .init(id), completionHandler: $0) }
+                                    try await store.completeKeepDownloadedAction(itemID: id, token: token)
                                 }
                             } else {
                                 // Explicit user intent must not wait for the global
@@ -77,7 +147,7 @@ extension AppModel {
                                 // repair. A coordinated read also verifies the real file,
                                 // rather than trusting a snapshot taken before eviction.
                                 guard try await store.availabilityActionToken(itemID: id, kind: "keep") == token,
-                                      try await store.item(id: id)?.availabilityPolicy == .keepDownloaded else { continue }
+                                      try await store.item(id: id)?.availabilityPolicy == requestedPolicy else { continue }
                                 let url = try await manager.boundedUserVisibleURL(for: .init(id))
                                 try await PinnedFileMaterializer(url: url, expectedSize: item.size).materialize()
                                 try Task.checkCancellation()
@@ -90,15 +160,18 @@ extension AppModel {
                             self?.availabilityActionMessage = "本地下载请求待重试：" + error.localizedDescription
                         }
                     }
-                    try await Task.sleep(for: .seconds(pins.isEmpty ? 2 : 1))
+                    try await wake.sleep(for: .seconds(pins.isEmpty ? 30 : 1))
                 } catch is CancellationError { return }
                 catch {
                     self?.reportTelemetryFailure(error, source: "downloadActions")
-                    do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                    do { try await wake.sleep(for: .seconds(10)) } catch { return }
                 }
             }
         }
         availabilityActionTask = Task { [weak self] in
+            let wake = AvailabilityWakeSignal()
+            let darwinToken = BinDriveDarwinSignal.observe(.availabilityChanged) { wake.signal() }
+            defer { _ = darwinToken }
             while !Task.isCancelled {
                 do {
                     await self?.importPendingReleaseIntents(store: store)
@@ -218,13 +291,14 @@ extension AppModel {
                             self?.availabilityActionMessage = note.text
                         } else { self?.availabilityActionMessage = nil }
                     }
-                    // Small scheduling yield while making progress. Deferred
-                    // retries are independently indexed and exponentially backed off.
-                    try await Task.sleep(for: .milliseconds(releases.isEmpty ? 2_000 : 250))
+                    // Small scheduling yield while making progress. When idle,
+                    // wait on Darwin availability signals with a 15s fallback
+                    // (which also services 30s post-upload auto-release timers).
+                    try await wake.sleep(for: .milliseconds(releases.isEmpty ? 15_000 : 250))
                 } catch is CancellationError { return }
                 catch {
                     self?.availabilityActionMessage = "空间操作等待恢复：" + error.localizedDescription
-                    do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                    do { try await wake.sleep(for: .seconds(30)) } catch { return }
                 }
             }
         }
@@ -327,6 +401,9 @@ extension AppModel {
         // system jobs before an explicit open can even enter our extension.
         pinnedFileRepairTasks = (0..<1).map { _ in
             Task { [weak self] in
+                let wake = AvailabilityWakeSignal()
+                let darwinToken = BinDriveDarwinSignal.observe(.availabilityChanged) { wake.signal() }
+                defer { _ = darwinToken }
                 var pendingSignals: [String] = []
                 var lastSignalFlush = Date.distantPast
                 while !Task.isCancelled {
@@ -338,7 +415,7 @@ extension AppModel {
                                 pendingSignals.removeAll()
                                 lastSignalFlush = Date()
                             }
-                            try await Task.sleep(for: .seconds(5)); continue
+                            try await wake.sleep(for: .seconds(15)); continue
                         }
                         let pinStore = try await pinStoreProvider.store()
                         let candidates = try await pinStore.reserveMissingPinnedFiles(limit: 1)
@@ -371,13 +448,19 @@ extension AppModel {
                                         pendingSignals.removeAll()
                                         lastSignalFlush = Date()
                                     }
+                                } else if try await pinStore.item(id: candidate.remoteID)?.availabilityPolicy == .cloudOnly {
+                                    // Policy was reversed to cloud-only while this file was
+                                    // downloading; queue silent eviction so bytes don't stay orphaned.
+                                    if (try? await pinStore.enqueueIdleAutoRelease(itemID: candidate.remoteID, relativePath: candidate.relativePath)) == true {
+                                        BinDriveDarwinSignal.post(.availabilityChanged)
+                                    }
                                 }
                             } catch is CancellationError { return }
                             catch is OutstandingSystemRequestCoordinator<URL>.AdmissionError {
                                 if let attempt = candidate.attempt { _ = try? await pinStore.deferHydrationAttempt(attempt) }
                                 // System backpressure is not a file failure; avoid cycling
                                 // every queued item while an OS callback is outstanding.
-                                try? await Task.sleep(for: .seconds(15))
+                                try? await wake.sleep(for: .seconds(15))
                             }
                             catch {
                                 if let attempt = candidate.attempt {
@@ -390,11 +473,11 @@ extension AppModel {
                             pendingSignals.removeAll()
                             lastSignalFlush = Date()
                         }
-                        try await Task.sleep(for: candidates.isEmpty ? .seconds(15) : .milliseconds(50))
+                        try await wake.sleep(for: candidates.isEmpty ? .seconds(60) : .milliseconds(50))
                     } catch is CancellationError { return }
                     catch {
                         self?.reportTelemetryFailure(error, source: "本地保留补下载")
-                        do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                        do { try await wake.sleep(for: .seconds(15)) } catch { return }
                     }
                 }
             }
@@ -408,7 +491,10 @@ extension AppModel {
               let manager = NSFileProviderManager(for: Self.nasDomain) else { return }
         keepDownloadedDiscoveryTask = Task { [weak self] in
             guard let self else { return }
+            let wake = AvailabilityWakeSignal()
+            let darwinToken = BinDriveDarwinSignal.observe(.availabilityChanged) { wake.signal() }
             defer {
+                _ = darwinToken
                 self.keepDownloadedDiscoveryTask = nil
                 self.keepDownloadedDiscoveryInProgress = false
             }
@@ -416,16 +502,15 @@ extension AppModel {
                 try await manager.signalEnumerator(for: .rootContainer)
                 while !Task.isCancelled {
                     if self.isPaused {
-                        try await Task.sleep(for: .seconds(1))
+                        try await wake.sleep(for: .seconds(5))
                         continue
                     }
                     _ = try await store.prepareDirectoryDiscoveryQueueIfNeeded()
                     let candidates = try await store.reserveDirectoryDiscoveryCandidates(limit: 6)
                     if candidates.isEmpty {
                         self.keepDownloadedDiscoveryInProgress = false
-                        // Keep listening for a new pin without tying it to the
-                        // hourly NAS manifest poll or rebuilding the queue.
-                        try await Task.sleep(for: .seconds(5))
+                        // Woken immediately on new pin via Darwin signal; 30s idle fallback.
+                        try await wake.sleep(for: .seconds(30))
                         continue
                     }
                     self.keepDownloadedDiscoveryInProgress = true
@@ -449,6 +534,7 @@ extension AppModel {
         localPresenceTask = Task { [weak self] in
             var store: MetadataStore?
             var lastActivityMaintenance = Date.distantPast
+            var lastIdleAutoRelease = Date.distantPast
             while !Task.isCancelled {
                 do {
                     if store == nil { store = try await MetadataStore.open(databaseURL: BinDrivePaths.metadataDatabaseURL(domainIdentifier: BinDrivePaths.nasDomainIdentifier)) }
@@ -474,13 +560,19 @@ extension AppModel {
                             }
                             lastActivityMaintenance = Date()
                         }
+                        if self?.isPaused == false,
+                           Date().timeIntervalSince(lastIdleAutoRelease) >= 1_800 {
+                            await self?.runIdleTemporaryAutoReleasePass(store: store, manager: manager)
+                            lastIdleAutoRelease = Date()
+                        }
                         try await self?.verifyRecentLocalPresence(store: store, manager: manager)
                     }
                 } catch {
                     if Task.isCancelled { break }
                     store = nil
                 }
-                do { try await Task.sleep(for: .seconds(3)) } catch { break }
+                let interval: Duration = self?.hasActiveFileTransfer == true ? .seconds(3) : .seconds(15)
+                do { try await Task.sleep(for: interval) } catch { break }
             }
         }
 
@@ -492,12 +584,14 @@ extension AppModel {
             forName: .fileProviderMaterializedSetDidChange, object: nil, queue: nil
         ) { _ in continuation.yield(()) }
         materializedPollTask = Task {
+            let darwinToken = BinDriveDarwinSignal.observe(.materializedChanged) { continuation.yield(()) }
+            defer { _ = darwinToken }
             // Register for system materialization notifications even while NAS
-            // configuration is retrying. Periodic reconciliation is a fallback.
+            // configuration is retrying. Periodic reconciliation is a long fallback.
             _ = await Self.domains()
             continuation.yield(())
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(60)) } catch { break }
+                do { try await Task.sleep(for: .seconds(300)) } catch { break }
                 continuation.yield(())
             }
         }
@@ -507,7 +601,7 @@ extension AppModel {
             var enumerationRetryDelay: Double = 0
             // Domain registration/root resolution and the upload controller
             // must get a startup window before optional whole-set telemetry.
-            var nextRead = ContinuousClock.now.advanced(by: .seconds(30))
+            var nextRead = ContinuousClock.now.advanced(by: .seconds(15))
             for await _ in updates {
                 if Task.isCancelled { break }
                 do {
@@ -520,7 +614,18 @@ extension AppModel {
                         ))
                     }
                     guard let store else { continue }
-                    if tracker == nil { tracker = MaterializedSetTracker { manager.enumeratorForMaterializedItems() } }
+                    if tracker == nil {
+                        let persisted = try? await store.persistedMaterializedSetState()
+                        let initialAnchor = persisted?.anchorData.map { NSFileProviderSyncAnchor($0) }
+                        let initialSnapshot = persisted.map {
+                            MaterializedSetSnapshot(fileIdentifiers: $0.fileIDs, directoryIdentifiers: $0.directoryIDs)
+                        }
+                        tracker = MaterializedSetTracker(
+                            factory: { manager.enumeratorForMaterializedItems() },
+                            initialAnchor: initialAnchor,
+                            initialSnapshot: initialAnchor == nil ? nil : initialSnapshot
+                        )
+                    }
                     guard let tracker else { continue }
                     // A very large File Provider domain can delay the system's
                     // whole-set callback. Verify completed downloads through
@@ -528,6 +633,9 @@ extension AppModel {
                     // not wait for that scan to recover.
                     let observationRevision = try await store.localObservationRevision()
                     let snapshot = try await tracker.read()
+                    if tracker.didResetExpiredAnchor {
+                        try? await store.clearPersistedMaterializedAnchor()
+                    }
                     enumerationRetryDelay = 0
                     // Migrate cached directory permissions through the provider
                     // change stream. Do this locally even when NAS is offline.
@@ -551,7 +659,8 @@ extension AppModel {
                         fileIDs: Array(Set(snapshot.fileIdentifiers).union(retained)),
                         directoryIDs: snapshot.directoryIdentifiers,
                         observationRevision: observationRevision,
-                        recentGraceInterval: 60
+                        recentGraceInterval: 60,
+                        anchorData: tracker.currentAnchorData
                     )
                     self?.materializedSnapshotReady = true
                     let badgeMigrationKey = "BinDrive.NAS.badgeArtwork.v1"
@@ -771,6 +880,42 @@ extension AppModel {
         }
     }
 
+    /// One-time migration after introducing distinct solid (`v5.pinned`) vs
+    /// hollow (`v4.local`) badges: replay every `keep_downloaded` item through
+    /// the working set and its parent directories so fileproviderd replaces
+    /// stale pre-Build-937 `v4.local` decorations with the solid pinned badge.
+    func refreshPinnedBadgeMigration(store: MetadataStore) async {
+        let key = "BinDrive.NAS.pinnedBadgeMigration.v1"
+        guard !UserDefaults.standard.bool(forKey: key),
+              let manager = NSFileProviderManager(for: Self.nasDomain) else { return }
+        do {
+            let ids = try await store.allKeepDownloadedItemIDs()
+            guard !ids.isEmpty else {
+                UserDefaults.standard.set(true, forKey: key)
+                return
+            }
+            for start in stride(from: 0, to: ids.count, by: 500) {
+                _ = try await store.recordRemoteChangeIDs(Array(ids[start..<min(start + 500, ids.count)]))
+            }
+            try await manager.signalEnumerator(for: .workingSet)
+            if let rootID = try await store.rootID() {
+                var parents = Set<NSFileProviderItemIdentifier>()
+                for id in ids {
+                    if let parentID = try? await store.item(id: id)?.parentID {
+                        parents.insert(parentID == rootID ? .rootContainer : .init(parentID))
+                    }
+                }
+                for parent in parents {
+                    try? await manager.signalEnumerator(for: parent)
+                }
+            }
+            UserDefaults.standard.set(true, forKey: key)
+            NSLog("BinDrive pinned badge migration replayed %ld keep_downloaded items", ids.count)
+        } catch {
+            NSLog("BinDrive pinned badge migration deferred: %@", error.localizedDescription)
+        }
+    }
+
     func refreshIncompletePinnedContentPolicies(store: MetadataStore) async {
         guard let manager = NSFileProviderManager(for: Self.nasDomain),
               var identifiers = try? await store.localStatusVerificationCandidates() else { return }
@@ -881,6 +1026,44 @@ extension AppModel {
         return expectedNames.intersection(visibleNames).count
     }
 
+    /// Frees temporary local copies (double-click or right-click "立即下载")
+    /// that have not been accessed for the configured idle period. Never touches
+    /// `keepDownloaded` ("始终保留在此设备上") items.
+    func runIdleTemporaryAutoReleasePass(store: MetadataStore, manager: NSFileProviderManager) async {
+        let days = LocalAvailabilityPreferences.temporaryDownloadAutoReleaseDays
+        guard days > 0 else { return }
+        let cutoff = Date().addingTimeInterval(-Double(days) * 86_400)
+        guard let rootURL = try? await manager.boundedUserVisibleURL(for: .rootContainer),
+              let candidates = try? await store.idleTemporaryLocalCandidates(olderThan: cutoff, limit: 16),
+              !candidates.isEmpty else { return }
+        var queued = 0
+        for candidate in candidates {
+            guard !Task.isCancelled else { return }
+            let fileURL = rootURL.appendingPathComponent(candidate.relativePath)
+            let lastActivity: Date? = await Task.detached(priority: .utility) {
+                var info = stat()
+                guard lstat(fileURL.path, &info) == 0 else { return nil }
+                if info.st_flags & UInt32(SF_DATALESS) != 0 { return nil }
+                let atime = Date(timeIntervalSince1970: Double(info.st_atimespec.tv_sec))
+                let mtime = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec))
+                let ctime = Date(timeIntervalSince1970: Double(info.st_ctimespec.tv_sec))
+                return max(max(atime, mtime), max(ctime, candidate.observedAt))
+            }.value
+            guard let lastActivity else { continue }
+            if lastActivity > cutoff {
+                try? await store.touchLocalMaterializedObservedAt(itemID: candidate.id, observedAt: lastActivity)
+                continue
+            }
+            if (try? await store.enqueueIdleAutoRelease(itemID: candidate.id, relativePath: candidate.relativePath)) == true {
+                queued += 1
+            }
+        }
+        if queued > 0 {
+            NSLog("BinDrive idle auto-release queued %ld temporary file(s) older than %ldd", queued, days)
+            BinDriveDarwinSignal.post(.availabilityChanged)
+        }
+    }
+
     func startSystemSyncTelemetry() {
         systemSyncTelemetryTask = Task { [weak self] in
             // Coalesce notifications with a bounded fallback. No per-file timer
@@ -888,13 +1071,15 @@ extension AppModel {
             let (events, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
             let observer = NotificationCenter.default.addObserver(forName: .fileProviderPendingSetDidChange,
                 object: nil, queue: nil) { _ in continuation.yield(()) }
+            let darwinToken = BinDriveDarwinSignal.observe(.pendingChanged) { continuation.yield(()) }
             let timer = Task {
                 while !Task.isCancelled {
-                    do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                    do { try await Task.sleep(for: .seconds(60)) } catch { return }
                     continuation.yield(())
                 }
             }
             defer {
+                _ = darwinToken
                 timer.cancel(); continuation.finish()
                 NotificationCenter.default.removeObserver(observer)
             }

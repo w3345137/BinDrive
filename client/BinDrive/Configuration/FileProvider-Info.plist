@@ -26,11 +26,19 @@
 		<array>
 			<dict>
 				<key>NSExtensionFileProviderActionActivationRule</key>
+				<string>fileproviderItems.@count &gt; 0 AND SUBQUERY ( fileproviderItems, $item, $item.isTrashed == NO AND ( $item.userInfo.bindriveCanDownload == YES OR ( $item.userInfo.bindriveCanDownload == NIL AND $item.userInfo.bindriveCanPin == YES AND $item.userInfo.bindriveSyncing == NO AND ( $item.isFolder == YES OR $item.userInfo.bindriveLocallyComplete == NO ) ) ) ).@count == fileproviderItems.@count</string>
+				<key>NSExtensionFileProviderActionIdentifier</key>
+				<string>com.workbuddy.bindrive.FileProviderActions.DownloadNow</string>
+				<key>NSExtensionFileProviderActionName</key>
+				<string>立即下载</string>
+			</dict>
+			<dict>
+				<key>NSExtensionFileProviderActionActivationRule</key>
 				<string>fileproviderItems.@count &gt; 0 AND SUBQUERY ( fileproviderItems, $item, $item.isTrashed == NO AND $item.userInfo.bindriveCanPin == YES ).@count == fileproviderItems.@count</string>
 				<key>NSExtensionFileProviderActionIdentifier</key>
 				<string>com.workbuddy.bindrive.FileProviderActions.KeepDownloaded</string>
 				<key>NSExtensionFileProviderActionName</key>
-				<string>下载到本地</string>
+				<string>始终保留在此设备上</string>
 			</dict>
 			<dict>
 				<key>NSExtensionFileProviderActionActivationRule</key>
@@ -76,6 +84,19 @@
 			</dict>
 			<dict>
 				<key>BadgeImageType</key>
+				<string>com.workbuddy.bindrive.icon-decoration.badge.pinned</string>
+				<key>Category</key>
+				<string>Badge</string>
+				<key>Identifier</key>
+				<string>com.workbuddy.bindrive.fileprovider.v5.pinned</string>
+				<key>Label</key>
+				<dict>
+					<key>NSStringFormat</key>
+					<string>始终保留在此设备上</string>
+				</dict>
+			</dict>
+			<dict>
+				<key>BadgeImageType</key>
 				<string>com.workbuddy.bindrive.icon-decoration.badge.local</string>
 				<key>Category</key>
 				<string>Badge</string>
@@ -84,7 +105,7 @@
 				<key>Label</key>
 				<dict>
 					<key>NSStringFormat</key>
-					<string>已下载到本机</string>
+					<string>临时已下载</string>
 				</dict>
 			</dict>
 			<dict>
@@ -112,7 +133,21 @@
 				<string>com.apple.icon-decoration.badge</string>
 			</array>
 			<key>UTTypeDescription</key>
-			<string>已下载到本机</string>
+			<string>始终保留在此设备上</string>
+			<key>UTTypeGlyphName</key>
+			<string>BinDrivePinnedBadge</string>
+			<key>UTTypeIconFile</key>
+			<string>BinDrivePinnedBadge.icns</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.workbuddy.bindrive.icon-decoration.badge.pinned</string>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>com.apple.icon-decoration.badge</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>临时已下载</string>
 			<key>UTTypeGlyphName</key>
 			<string>BinDriveLocalBadge</string>
 			<key>UTTypeIconFile</key>

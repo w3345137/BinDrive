@@ -310,12 +310,12 @@ final class MenuBarIconHidingTests: XCTestCase {
 
     func testUnconfirmedIdentityChangePreservesAllSavedModes() {
         let modes: [String: MenuBarIconMode] = [
-            "com.example.workapp|3": .alwaysHidden,
-            "com.example.workapp|8": .visible,
+            "com.tencent.cscec|3": .alwaysHidden,
+            "com.tencent.cscec|8": .visible,
         ]
         let migration = MenuBarIconHidingModel.migratingStaleModes(
             modes,
-            liveIDsByBundle: ["com.example.workapp": ["com.example.workapp|item-9"]]
+            liveIDsByBundle: ["com.tencent.cscec": ["com.tencent.cscec|item-9"]]
         )
 
         XCTAssertEqual(migration.modes, modes)
@@ -674,6 +674,235 @@ final class MenuBarIconHidingTests: XCTestCase {
         let index = MenuBarIconHidingModel.insertionIndex(
             in: ["d"], modes: ["d": .drawer], icons: [icon], for: icon)
         XCTAssertEqual(index, 0)
+    }
+
+    // MARK: - 自定义 autosaveName 与拖放抗抖动恢复
+
+    func testPreferredPositionKeyPrefersCustomAutosaveNameOverSyntheticItemZero() {
+        // 干净域：只有自定义 autosaveName，窗口标题是 Item-0 时绝不能造假 Item-0 键。
+        let cleanKimi: [String: Any] = [
+            "NSStatusItem Preferred Position KimiCU.StatusItem": 387.0,
+        ]
+        XCTAssertEqual(
+            MenuBarPositionBands.preferredPositionKey(
+                windowTitle: "Item-0",
+                domain: cleanKimi,
+                expectedPosition: 617,
+                appItemCount: 1
+            ),
+            "NSStatusItem Preferred Position KimiCU.StatusItem"
+        )
+
+        // 被旧版污染过的域：同时存在 Item-0 和单自定义键，哪怕图标刚移出屏外（expectedPosition == 0）也选自定义键。
+        let pollutedTinyCal: [String: Any] = [
+            "NSStatusItem Preferred Position Item-0": 120.0,
+            "NSStatusItem Preferred Position TinyCalX": 196.0,
+        ]
+        XCTAssertEqual(
+            MenuBarPositionBands.preferredPositionKey(
+                windowTitle: "Item-0",
+                domain: pollutedTinyCal,
+                expectedPosition: 0,
+                appItemCount: 1
+            ),
+            "NSStatusItem Preferred Position TinyCalX"
+        )
+
+        // 全新匿名状态项（域内无任何键）：仍回退到 Item-0。
+        XCTAssertEqual(
+            MenuBarPositionBands.preferredPositionKey(
+                windowTitle: "Item-0",
+                domain: [:],
+                expectedPosition: 300,
+                appItemCount: 1
+            ),
+            "NSStatusItem Preferred Position Item-0"
+        )
+    }
+
+    func testShouldInvalidateStoredPreferredKeyUpgradesPollutedItemZeroAndProtectsCustomKey() {
+        let domain: [String: Any] = [
+            "NSStatusItem Preferred Position Item-0": 16928.0,
+            "NSStatusItem Preferred Position KimiCU.StatusItem": 387.0,
+        ]
+        XCTAssertTrue(
+            MenuBarPositionBands.shouldInvalidateStoredPreferredKey(
+                storedKey: "NSStatusItem Preferred Position Item-0",
+                windowTitle: "",
+                domain: domain,
+                appItemCount: 1
+            )
+        )
+        XCTAssertFalse(
+            MenuBarPositionBands.shouldInvalidateStoredPreferredKey(
+                storedKey: "NSStatusItem Preferred Position KimiCU.StatusItem",
+                windowTitle: "Item-0",
+                domain: domain,
+                appItemCount: 1
+            )
+        )
+    }
+
+    func testResolveScannedIdentityRecoversSingleItemAppNameLegacyMode() {
+        let modes: [String: MenuBarIconMode] = ["ai.kimi.cu|KimiCU": .drawer]
+        XCTAssertEqual(
+            MenuBarIconHidingModel.resolveScannedIdentity(
+                bundleID: "ai.kimi.cu",
+                identifier: "",
+                title: "",
+                description: "",
+                appName: "KimiCU",
+                index: 0,
+                itemCount: 1,
+                modes: modes
+            ),
+            "ai.kimi.cu|KimiCU"
+        )
+        // 多图标应用绝不猜测 appName 迁移
+        XCTAssertEqual(
+            MenuBarIconHidingModel.resolveScannedIdentity(
+                bundleID: "ai.kimi.cu",
+                identifier: "",
+                title: "",
+                description: "",
+                appName: "KimiCU",
+                index: 0,
+                itemCount: 2,
+                modes: modes
+            ),
+            "ai.kimi.cu|item-0"
+        )
+        // canonicalID 已存在时优先使用 canonicalID
+        XCTAssertEqual(
+            MenuBarIconHidingModel.resolveScannedIdentity(
+                bundleID: "ai.kimi.cu",
+                identifier: "",
+                title: "",
+                description: "",
+                appName: "KimiCU",
+                index: 0,
+                itemCount: 1,
+                modes: ["ai.kimi.cu|KimiCU": .drawer, "ai.kimi.cu|item-0": .visible]
+            ),
+            "ai.kimi.cu|item-0"
+        )
+    }
+
+    func testLifecycleApplicationEventDoesNotCancelManualArrangement() {
+        XCTAssertFalse(MenuBarIconHidingModel.shouldCancelMoveExecutor(for: .application, manualArrangementActive: true))
+        XCTAssertTrue(MenuBarIconHidingModel.shouldCancelMoveExecutor(for: .application, manualArrangementActive: false))
+        for event in [
+            MenuBarLayoutLifecycle.Event.sleep, .wake, .screenWake, .space, .screen,
+            .displayReconfigurationBegan, .displayReconfigurationEnded
+        ] {
+            XCTAssertTrue(MenuBarIconHidingModel.shouldCancelMoveExecutor(for: event, manualArrangementActive: true))
+        }
+    }
+
+    @MainActor
+    func testDisplayReconfigurationLifecycleEmitsPairedBeginAndEndEvents() {
+        var received: [MenuBarLayoutLifecycle.Event] = []
+        let lifecycle = MenuBarLayoutLifecycle(
+            workspace: NotificationCenter(),
+            application: NotificationCenter(),
+            registerDisplayCallback: false
+        ) { received.append($0) }
+        lifecycle.start()
+        // End before begin is a no-op.
+        lifecycle.handleDisplayReconfiguration(isBegin: false)
+        XCTAssertEqual(received, [])
+        // Repeated begin emits only one began event.
+        lifecycle.handleDisplayReconfiguration(isBegin: true)
+        lifecycle.handleDisplayReconfiguration(isBegin: true)
+        XCTAssertEqual(received, [.displayReconfigurationBegan])
+        // Matching end emits ended event.
+        lifecycle.handleDisplayReconfiguration(isBegin: false)
+        XCTAssertEqual(received, [.displayReconfigurationBegan, .displayReconfigurationEnded])
+        // Stale generation after stop is ignored.
+        lifecycle.stop()
+        lifecycle.handleDisplayReconfiguration(isBegin: true, generation: 0)
+        XCTAssertEqual(received, [.displayReconfigurationBegan, .displayReconfigurationEnded])
+    }
+
+    @MainActor
+    func testPerformManualMoveWaitsForQuietAfterSettlingAndRetriesOnPointerYield() async throws {
+        let candidate = MenuBarIconHidingModel.ManualMoveCandidate(
+            source: MenuBarWindowReference(windowID: 10, ownerPID: 100, frame: CGRect(x: 857, y: 0, width: 38, height: 33), title: ""),
+            destination: MenuBarWindowReference(windowID: 20, ownerPID: 200, frame: CGRect(x: -4238, y: 0, width: 5016, height: 33), title: "BinDriveHiddenAnchor"),
+            x: -4236
+        )
+        var quietChecks = 0
+        var executeAttempts = 0
+        try await MenuBarIconHidingModel.performManualMoveWithQuietRetry(
+            overallTimeout: .seconds(2),
+            settleInterval: .milliseconds(5),
+            quietPollInterval: .milliseconds(5),
+            isStillActive: { true },
+            isInputQuiet: {
+                quietChecks += 1
+                // 前两次还在移动鼠标，之后静止；首次执行被触控板轻触打断后，下一次检查再度短暂移动再静止
+                return quietChecks >= 3 && quietChecks != 4
+            },
+            sampleCandidate: { candidate },
+            executeMove: { _ in
+                executeAttempts += 1
+                if executeAttempts == 1 {
+                    throw CancellationError()
+                }
+            }
+        )
+        XCTAssertEqual(executeAttempts, 2)
+        XCTAssertGreaterThanOrEqual(quietChecks, 5)
+    }
+
+    @MainActor
+    func testPerformManualMoveReturnsClearErrorWhenPointerNeverSettles() async {
+        let candidate = MenuBarIconHidingModel.ManualMoveCandidate(
+            source: MenuBarWindowReference(windowID: 10, ownerPID: 100, frame: CGRect(x: 857, y: 0, width: 38, height: 33), title: ""),
+            destination: MenuBarWindowReference(windowID: 20, ownerPID: 200, frame: CGRect(x: -4238, y: 0, width: 5016, height: 33), title: "BinDriveHiddenAnchor"),
+            x: -4236
+        )
+        do {
+            try await MenuBarIconHidingModel.performManualMoveWithQuietRetry(
+                overallTimeout: .milliseconds(60),
+                settleInterval: .milliseconds(5),
+                quietPollInterval: .milliseconds(5),
+                isStillActive: { true },
+                isInputQuiet: { false },
+                sampleCandidate: { candidate },
+                executeMove: { _ in XCTFail("Should not execute while input is never quiet") }
+            )
+            XCTFail("Expected timeout error")
+        } catch {
+            XCTAssertEqual((error as NSError).code, 54)
+        }
+    }
+
+    @MainActor
+    func testPerformManualMoveStopsImmediatelyWhenNoLongerActive() async {
+        let candidate = MenuBarIconHidingModel.ManualMoveCandidate(
+            source: MenuBarWindowReference(windowID: 10, ownerPID: 100, frame: CGRect(x: 857, y: 0, width: 38, height: 33), title: ""),
+            destination: MenuBarWindowReference(windowID: 20, ownerPID: 200, frame: CGRect(x: -4238, y: 0, width: 5016, height: 33), title: "BinDriveHiddenAnchor"),
+            x: -4236
+        )
+        var active = true
+        do {
+            try await MenuBarIconHidingModel.performManualMoveWithQuietRetry(
+                overallTimeout: .seconds(2),
+                settleInterval: .milliseconds(5),
+                quietPollInterval: .milliseconds(5),
+                isStillActive: { active },
+                isInputQuiet: { true },
+                sampleCandidate: { candidate },
+                executeMove: { _ in
+                    active = false
+                    throw CancellationError()
+                }
+            )
+            XCTFail("Expected CancellationError")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
     }
 }
 

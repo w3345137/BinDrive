@@ -247,4 +247,16 @@ final class MenuBarMoveExecutorTests: XCTestCase {
         _ = try? await first.value
         XCTAssertTrue(trace.events.isEmpty)
     }
+
+    func testProgressiveInterEventDelayIsRespectedDuringRetry() async throws {
+        var retryRequest = Self.request
+        retryRequest.interEventDelay = 0.035
+        let request = retryRequest
+        let trace = MoveTrace(), token = MenuBarMoveCancellation()
+        let elapsedMs = try await MenuBarEventLoop.shared.perform(cancellation: token) {
+            try MenuBarMoveTransaction.run(request, cancellation: token, driver: TestMoveDriver(.success, trace: trace))
+        }
+        XCTAssertEqual(trace.events, ["pointer-start", "down", "up", "pointer-finish"])
+        XCTAssertGreaterThanOrEqual(elapsedMs, 25)
+    }
 }

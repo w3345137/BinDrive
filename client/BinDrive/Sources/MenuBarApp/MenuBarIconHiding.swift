@@ -117,23 +117,63 @@ enum MenuBarPositionBands {
     static func preferredPositionKey(
         windowTitle: String,
         domain: [String: Any],
-        expectedPosition: Double
+        expectedPosition: Double,
+        appItemCount: Int? = nil
     ) -> String? {
         let prefix = "NSStatusItem Preferred Position "
-        if !windowTitle.isEmpty {
-            let exact = prefix + windowTitle
-            if domain[exact] != nil || windowTitle.hasPrefix("Item-") {
-                return exact
-            }
-        }
         let candidates = domain.compactMap { pair -> (String, Double)? in
             guard pair.key.hasPrefix(prefix), let position = numericValue(pair.value) else { return nil }
             return (pair.key, position)
         }
+        let customCandidates = candidates.filter { !$0.0.hasPrefix(prefix + "Item-") }
+        if !windowTitle.isEmpty {
+            let exact = prefix + windowTitle
+            if !windowTitle.hasPrefix("Item-") {
+                if domain[exact] != nil { return exact }
+            } else if domain[exact] != nil {
+                // Only trust an anonymous Item-N key directly when the app has no
+                // custom autosaveName keys (which could otherwise be masked by a
+                // stale Item-0 key written alongside a custom key like KimiCU.StatusItem).
+                if customCandidates.isEmpty { return exact }
+            } else if candidates.isEmpty {
+                // Brand-new default status item that has not yet persisted a key.
+                return exact
+            }
+        }
+        if appItemCount == 1, customCandidates.count == 1 {
+            return customCandidates[0].0
+        }
         if candidates.count == 1 { return candidates[0].0 }
-        return candidates.min {
-            abs($0.1 - expectedPosition) < abs($1.1 - expectedPosition)
+        return candidates.min { lhs, rhs in
+            let leftDistance = abs(lhs.1 - expectedPosition)
+            let rightDistance = abs(rhs.1 - expectedPosition)
+            if leftDistance != rightDistance { return leftDistance < rightDistance }
+            let leftCustom = !lhs.0.hasPrefix(prefix + "Item-")
+            let rightCustom = !rhs.0.hasPrefix(prefix + "Item-")
+            if leftCustom != rightCustom { return leftCustom }
+            return lhs.0 < rhs.0
         }?.0
+    }
+
+    static func shouldInvalidateStoredPreferredKey(
+        storedKey: String,
+        windowTitle: String,
+        domain: [String: Any],
+        appItemCount: Int? = nil
+    ) -> Bool {
+        guard domain[storedKey] != nil else { return true }
+        let prefix = "NSStatusItem Preferred Position "
+        guard storedKey.hasPrefix(prefix + "Item-") else { return false }
+        let customKeys = domain.keys.filter { $0.hasPrefix(prefix) && !$0.hasPrefix(prefix + "Item-") }
+        if appItemCount == 1, customKeys.count == 1 {
+            return true
+        }
+        if windowTitle.hasPrefix("Item-"),
+           domain[prefix + windowTitle] != nil,
+           storedKey != prefix + windowTitle {
+            return true
+        }
+        return false
     }
 
     static func numericValue(_ value: Any?) -> Double? {
@@ -522,6 +562,8 @@ final class MenuBarIconHidingModel {
     private var started = false
     private var manualArrangementActive = false
     private var systemSleeping = false
+    private var displayReconfiguring = false
+    private var recoveryRelayWork: Task<Void, Never>?
     private(set) var layoutHealth: MenuBarLayoutHealth?
     /// 用户刚完成一次拖动；短暂抑制自动恢复，避免和用户动作抢跑。
     private var lastUserReorderAt: TimeInterval = 0
@@ -674,6 +716,7 @@ final class MenuBarIconHidingModel {
         guard !started else { return }
         started = true
         systemSleeping = false
+        displayReconfiguring = false
         if modesNormalizedAtLoad {
             modesNormalizedAtLoad = false
             persistModes()
@@ -685,16 +728,28 @@ final class MenuBarIconHidingModel {
             self.layoutReason = event.rawValue
             self.recoveryEpoch &+= 1
             self.lastTransitionAt = ProcessInfo.processInfo.systemUptime
-            self.moveExecutor.cancel()
+            if Self.shouldCancelMoveExecutor(for: event, manualArrangementActive: self.manualArrangementActive) {
+                self.moveExecutor.cancel()
+            }
             switch event {
             case .sleep:
                 self.systemSleeping = true
                 self.backgroundReconciliationWork?.cancel()
+                self.recoveryRelayWork?.cancel()
                 self.anchorController.suspend()
                 self.layoutPhase = "sleeping"
                 self.publishLayoutReport()
             case .wake, .screenWake:
                 self.systemSleeping = false
+                self.scheduleBackgroundReconciliation(reason: event.rawValue)
+            case .displayReconfigurationBegan:
+                self.displayReconfiguring = true
+                self.backgroundReconciliationWork?.cancel()
+                self.recoveryRelayWork?.cancel()
+                self.layoutPhase = "display-reconfiguring"
+                self.publishLayoutReport()
+            case .displayReconfigurationEnded:
+                self.displayReconfiguring = false
                 self.scheduleBackgroundReconciliation(reason: event.rawValue)
             case .space, .screen, .application:
                 self.scheduleBackgroundReconciliation(reason: event.rawValue)
@@ -719,7 +774,7 @@ final class MenuBarIconHidingModel {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(15)) } catch { return }
                 guard let self, self.started else { return }
-                guard !self.systemSleeping, self.updatingIconID == nil else { continue }
+                guard !self.systemSleeping, !self.displayReconfiguring, self.updatingIconID == nil else { continue }
                 // Cheap WindowServer inventory only; AX scans occur on change.
                 let current = MenuBarWindowBridge.windows().map {
                     "\($0.windowID):\($0.frame):\($0.onScreen)"
@@ -791,6 +846,9 @@ final class MenuBarIconHidingModel {
         isLoadingMirroredMenu = false
         backgroundReconciliationWork?.cancel()
         backgroundReconciliationWork = nil
+        recoveryRelayWork?.cancel()
+        recoveryRelayWork = nil
+        displayReconfiguring = false
         reconciliationRequested = false
         preferenceWork?.cancel()
         preferenceWork = nil
@@ -806,7 +864,7 @@ final class MenuBarIconHidingModel {
     }
 
     private func scheduleBackgroundReconciliation(reason: String) {
-        guard started, !systemSleeping else { return }
+        guard started, !systemSleeping, !displayReconfiguring else { return }
         layoutReason = reason
         // A new notification may debounce a pending check, but must never
         // cancel a boundary repair halfway through removing/recreating items.
@@ -817,7 +875,7 @@ final class MenuBarIconHidingModel {
         backgroundReconciliationWork?.cancel()
         backgroundReconciliationWork = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .milliseconds(650)) } catch { return }
-            guard let self, self.started, !self.systemSleeping else { return }
+            guard let self, self.started, !self.systemSleeping, !self.displayReconfiguring else { return }
             self.backgroundReconciliationIsRunning = true
             defer {
                 self.backgroundReconciliationIsRunning = false
@@ -829,7 +887,7 @@ final class MenuBarIconHidingModel {
             // notification. Recheck in a bounded window, never reveal to poll.
             for delay in [1.0, 2.0] {
                 do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-                guard self.started, !self.systemSleeping else { return }
+                guard self.started, !self.systemSleeping, !self.displayReconfiguring else { return }
                 await self.reconcileLayout()
             }
         }
@@ -884,6 +942,16 @@ final class MenuBarIconHidingModel {
         }
     }
 
+    nonisolated static func shouldCancelMoveExecutor(
+        for event: MenuBarLayoutLifecycle.Event,
+        manualArrangementActive: Bool
+    ) -> Bool {
+        if event == .application && manualArrangementActive {
+            return false
+        }
+        return true
+    }
+
     nonisolated static func stableMenuIdentity(bundleID: String, identifier: String, title: String, description: String, index: Int) -> String {
         if bundleID == "com.apple.TextInputMenuAgent", index == 0 {
             return bundleID + "|input-source-status"
@@ -891,6 +959,35 @@ final class MenuBarIconHidingModel {
         // Titles/descriptions include unread counts and other dynamic text.
         // They label an item; they cannot establish its persistent identity.
         return bundleID + "|" + (identifier.isEmpty ? "item-\(index)" : identifier)
+    }
+
+    /// Preserve an exact historical configured label without guessing a
+    /// migration when multiple items belong to an app.
+    nonisolated static func resolveScannedIdentity(
+        bundleID: String,
+        identifier: String,
+        title: String,
+        description: String,
+        appName: String,
+        index: Int,
+        itemCount: Int,
+        modes: [String: MenuBarIconMode]
+    ) -> String {
+        let canonicalID = stableMenuIdentity(
+            bundleID: bundleID,
+            identifier: identifier,
+            title: title,
+            description: description,
+            index: index
+        )
+        guard identifier.isEmpty, modes[canonicalID] == nil else { return canonicalID }
+        let legacyID = bundleID + "|" + ([title, description].first { !$0.isEmpty } ?? "item-\(index)")
+        if modes[legacyID] != nil { return legacyID }
+        if itemCount == 1, !appName.isEmpty {
+            let appNameLegacyID = bundleID + "|" + appName
+            if modes[appNameLegacyID] != nil { return appNameLegacyID }
+        }
+        return canonicalID
     }
 
     nonisolated static func canonicalMenuIcons(_ candidates: [ManagedMenuBarIcon], modes: [String: MenuBarIconMode]) -> [ManagedMenuBarIcon] {
@@ -919,9 +1016,11 @@ final class MenuBarIconHidingModel {
             AXUIElementSetMessagingTimeout(root, 0.08)
             guard let extras: AXUIElement = value(root, attribute: "AXExtrasMenuBar"),
                   let children: [AXUIElement] = value(extras, attribute: kAXChildrenAttribute) else { continue }
-            for (index, element) in children.enumerated() {
+            let menuItems = children.filter { element in
                 let role: String = value(element, attribute: kAXRoleAttribute) ?? ""
-                guard role == kAXMenuBarItemRole as String || role == "AXMenuExtra" else { continue }
+                return role == kAXMenuBarItemRole as String || role == "AXMenuExtra"
+            }
+            for (index, element) in menuItems.enumerated() {
                 guard let frame = elementFrame(element), frame.width > 0 else { continue }
                 let identifier: String = value(element, attribute: kAXIdentifierAttribute) ?? ""
                 let title: String = value(element, attribute: kAXTitleAttribute) ?? ""
@@ -931,11 +1030,16 @@ final class MenuBarIconHidingModel {
                     ? "系统输入法切换"
                     : ([title, description, appName].first { !$0.isEmpty } ?? appName)
                 let bundleID = app.bundleIdentifier
-                let canonicalID = stableMenuIdentity(bundleID: bundleID, identifier: identifier, title: title, description: description, index: index)
-                let legacyID = bundleID + "|" + ([title, description].first { !$0.isEmpty } ?? "item-\(index)")
-                // Preserve an exact historical configured label without
-                // guessing a migration when multiple items belong to an app.
-                let id = identifier.isEmpty && modes[canonicalID] == nil && modes[legacyID] != nil ? legacyID : canonicalID
+                let id = resolveScannedIdentity(
+                    bundleID: bundleID,
+                    identifier: identifier,
+                    title: title,
+                    description: description,
+                    appName: appName,
+                    index: index,
+                    itemCount: menuItems.count,
+                    modes: modes
+                )
                 let matchedWindow = MenuBarWindowBridge.bestMatch(
                     ownerPID: app.pid,
                     frame: frame,
@@ -1262,13 +1366,16 @@ final class MenuBarIconHidingModel {
         var route = button == .primary ? "snapshot" : "capture-secondary"
         mirroredMenuWork = Task { @MainActor [weak self] in
             guard let self else { return }
+            var handedOffToActivation = false
             defer {
                 UserDefaults.standard.set(
                     ["item": iconID, "route": route, "button": button.rawValue, "date": Date().description],
                     forKey: "menu-bar-icon-hiding.last-mirrored-menu"
                 )
                 if self.expandedMenuIconID == iconID { self.isLoadingMirroredMenu = false }
-                self.finishLayoutOperation()
+                if !handedOffToActivation {
+                    self.finishLayoutOperation()
+                }
             }
             if button == .primary, let element = self.elements[iconID],
                let items = await Self.mirroredMenuSnapshotOffMain(SendableAXElement(element: element)) {
@@ -1288,6 +1395,7 @@ final class MenuBarIconHidingModel {
             route = "fallback-native"
             guard self.expandedMenuIconID == iconID, !Task.isCancelled else { return }
             self.collapseMirroredMenu()
+            handedOffToActivation = true
             self.finishLayoutOperation()
             self.activate(icon, button: button)
         }
@@ -1319,26 +1427,35 @@ final class MenuBarIconHidingModel {
         collapseMirroredMenu()
         guard updatingIconID == nil else { return }
         updatingIconID = icon.id
-        Task { @MainActor [weak self] in
+        mirroredMenuWork = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.finishLayoutOperation() }
+            var handedOffToActivation = false
+            defer {
+                if !handedOffToActivation {
+                    self.finishLayoutOperation()
+                }
+            }
             if button == .primary,
                AXUIElementPerformAction(item.element, kAXPressAction as CFString) == .success {
+                handedOffToActivation = true
                 self.finishLayoutOperation()
                 self.refresh()
                 return
             }
             var pressed = await self.pressMirroredItem(icon: icon, indexPath: item.indexPath,
                 title: item.title, button: button, useAnchor: false)
-            if !pressed {
+            if !pressed, !Task.isCancelled {
                 pressed = await self.pressMirroredItem(icon: icon, indexPath: item.indexPath,
                     title: item.title, button: button, useAnchor: true)
             }
+            guard !Task.isCancelled else { return }
             if pressed {
+                handedOffToActivation = true
                 self.finishLayoutOperation()
                 self.refresh()
                 return
             }
+            handedOffToActivation = true
             self.finishLayoutOperation()
             self.activate(icon, button: button)
         }
@@ -1638,7 +1755,6 @@ final class MenuBarIconHidingModel {
                 statusMessage = "菜单栏顺序已更新"
             } catch {
                 moveFailure = error is CancellationError ? "移动已取消" : error.localizedDescription
-                moveFailedIconIDs.insert(icon.id)
                 logger.error("User-initiated reorder move failed for \(icon.id, privacy: .public): \(error.localizedDescription, privacy: .public)")
             }
             manualArrangementActive = false
@@ -1667,7 +1783,8 @@ final class MenuBarIconHidingModel {
         // 整段重写首选位置，App 重启后布局与面板顺序一致。
         for zone in Set([previousZone, newZone]) {
             for member in icons where member.mode == zone {
-                _ = await savePreferredPosition(for: member, mode: zone, previousMode: member.mode)
+                let memberPreviousMode = member.id == icon.id ? previousZone : member.mode
+                _ = await savePreferredPosition(for: member, mode: zone, previousMode: memberPreviousMode)
             }
         }
         await reconcileLayout()
@@ -1686,22 +1803,23 @@ final class MenuBarIconHidingModel {
         }
         if isVisibleOrderSatisfied(iconID: icon.id) { return }
         do {
-            try await moveVisibleIconToOrder(iconID: icon.id)
+            try await moveVisibleIconToOrder(iconID: icon.id, interEventDelay: 0.015)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            // 邻居窗口可能在拖动期间重建；刷新后重算落点再试一次。
+            // 邻居窗口可能在拖动期间重建或目标主线程短暂繁忙；刷新后拉长 down→up 保持时间再试一次。
             await rescan(retaining: modes)
             guard started, icons.contains(where: { $0.id == icon.id }) else { throw error }
-            try await moveVisibleIconToOrder(iconID: icon.id)
+            try await moveVisibleIconToOrder(iconID: icon.id, interEventDelay: 0.035)
         }
     }
 
-    private func moveVisibleIconToOrder(iconID: String) async throws {
-        try await moveMenuBarWindow(iconID: iconID, target: .visibleOrder)
-        try await Task.sleep(for: .milliseconds(300))
-        await rescan(retaining: modes)
-        guard isVisibleOrderSatisfied(iconID: iconID) else {
+    private func moveVisibleIconToOrder(iconID: String, interEventDelay: Double = 0.015) async throws {
+        try await moveMenuBarWindow(iconID: iconID, target: .visibleOrder, interEventDelay: interEventDelay)
+        let settled = try await waitForLayoutCondition {
+            self.isVisibleOrderSatisfied(iconID: iconID)
+        }
+        guard settled else {
             throw NSError(domain: "BinDrive.MenuBar", code: 53,
                           userInfo: [NSLocalizedDescriptionKey: "系统没有接受本次顺序调整"])
         }
@@ -1789,7 +1907,7 @@ final class MenuBarIconHidingModel {
     /// 调用方持有操作标记；单项修改与全局核对共用同一操作生命周期。
     private func reconcileLayoutWhileLocked() async {
         reconciliationRequested = false
-        guard started, !systemSleeping, !Task.isCancelled else { return }
+        guard started, !systemSleeping, !displayReconfiguring, !Task.isCancelled else { return }
         layoutPhase = "observing"
         let savedModes = modes
         guard AXIsProcessTrusted() else {
@@ -1811,21 +1929,21 @@ final class MenuBarIconHidingModel {
         // Reposition only our own main item when visible peers ended up on
         // its left. No synthesized mouse movement is involved in this repair.
         await repairOwnBoundaryIfNeeded(retaining: savedModes)
-        guard started, !systemSleeping, !Task.isCancelled else { return }
+        guard started, !systemSleeping, !displayReconfiguring, !Task.isCancelled else { return }
         anchorController.configure(hasPermanentItems: savedModes.values.contains(.alwaysHidden))
         await anchorController.settle()
-        guard started, !systemSleeping, !Task.isCancelled else { return }
+        guard started, !systemSleeping, !displayReconfiguring, !Task.isCancelled else { return }
         await rescan(retaining: savedModes)
-        guard started, !systemSleeping, !Task.isCancelled else { return }
+        guard started, !systemSleeping, !displayReconfiguring, !Task.isCancelled else { return }
         refreshLayoutHealth()
-        var recoveredVisible = false
+        var recoveredAny = false
         if !(layoutHealth?.misplacedVisibleIDs.isEmpty ?? true) {
-            recoveredVisible = await recoverMisplacedVisibleItem(retaining: savedModes)
+            recoveredAny = await recoverMisplacedVisibleItem(retaining: savedModes)
             refreshLayoutHealth()
         }
         // 同一次核对里只移动一项；刚恢复过可见项就让下一轮处理其余异常。
-        if !recoveredVisible, layoutHealth?.policySatisfied != true {
-            await recoverOneMisplacedItem(retaining: savedModes)
+        if !recoveredAny, layoutHealth?.policySatisfied != true {
+            recoveredAny = await recoverOneMisplacedItem(retaining: savedModes)
             refreshLayoutHealth()
         }
         layoutPhase = layoutHealth?.policySatisfied == true ? "healthy"
@@ -1834,6 +1952,22 @@ final class MenuBarIconHidingModel {
         // Explicit success/retry owns clearing its failure state.
         updateLayoutStatus()
         publishLayoutReport()
+        if recoveredAny, layoutHealth?.policySatisfied == false {
+            scheduleRecoveryRelay()
+        }
+    }
+
+    /// 连续存在多项错侧时，每成功提交一项后间隔 1.5s 接力处理下一项，不必干等 15s 巡检。
+    private func scheduleRecoveryRelay() {
+        recoveryRelayWork?.cancel()
+        recoveryRelayWork = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
+            guard let self, self.started, !self.systemSleeping, !self.displayReconfiguring else { return }
+            self.recoveryRelayWork = nil
+            if self.layoutHealth?.policySatisfied == false {
+                await self.reconcileLayout()
+            }
+        }
     }
 
     private func repairOwnBoundaryIfNeeded(retaining savedModes: [String: MenuBarIconMode]) async {
@@ -1947,7 +2081,7 @@ final class MenuBarIconHidingModel {
     /// 这里只强校验目标自身与主项几何，用同一个移动执行器把它送回主项右侧。
     @discardableResult
     private func recoverMisplacedVisibleItem(retaining savedModes: [String: MenuBarIconMode]) async -> Bool {
-        guard !manualArrangementActive, !automaticRecoveryActive, started, !systemSleeping else { return false }
+        guard !manualArrangementActive, !automaticRecoveryActive, started, !systemSleeping, !displayReconfiguring else { return false }
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastUserReorderAt >= 2 else {
             lastAutomaticAction["result"] = "deferred-user-reorder"
@@ -1959,7 +2093,7 @@ final class MenuBarIconHidingModel {
         }
         guard let misplacedID = layoutHealth?.misplacedVisibleIDs.first else { return false }
         await rescan(retaining: savedModes)
-        guard started, !systemSleeping, !Task.isCancelled,
+        guard started, !systemSleeping, !displayReconfiguring, !Task.isCancelled,
               let icon = icons.first(where: { $0.id == misplacedID }),
               icon.mode == .visible,
               let sourceWindowID = icon.windowID, sourceWindowID > 0,
@@ -1969,7 +2103,7 @@ final class MenuBarIconHidingModel {
         let initialFrame = icon.frame
         do { try await Task.sleep(for: .milliseconds(250)) } catch { return false }
         await rescan(retaining: savedModes)
-        guard started, !systemSleeping, !Task.isCancelled,
+        guard started, !systemSleeping, !displayReconfiguring, !Task.isCancelled,
               let stable = icons.first(where: { $0.id == misplacedID }),
               stable.windowID == sourceWindowID, stable.ownerPID == icon.ownerPID,
               abs(stable.frame.minX - initialFrame.minX) <= 1,
@@ -2002,12 +2136,13 @@ final class MenuBarIconHidingModel {
         movementAttemptCount += 1
         publishLayoutReport()
         do {
+            let holdDelay = attempts.count == 0 ? 0.015 : 0.035
             _ = try await moveExecutor.perform(sourcePID: icon.ownerPID,
                 sourceWindowID: sourceWindowID, destinationWindowID: destinationWindowID,
-                destinationPoint: destinationPoint)
+                destinationPoint: destinationPoint, interEventDelay: holdDelay)
             for _ in 0..<5 {
                 try await Task.sleep(for: .milliseconds(120))
-                guard started, !systemSleeping else { throw CancellationError() }
+                guard started, !systemSleeping, !displayReconfiguring else { throw CancellationError() }
                 await rescan(retaining: savedModes)
                 guard let moved = icons.first(where: { $0.id == misplacedID }) else {
                     throw NSError(domain: "BinDrive.MenuBar", code: 66,
@@ -2042,40 +2177,41 @@ final class MenuBarIconHidingModel {
         return false
     }
 
-    private func recoverOneMisplacedItem(retaining savedModes: [String: MenuBarIconMode]) async {
-        guard !manualArrangementActive, !automaticRecoveryActive, started, !systemSleeping else { return }
+    @discardableResult
+    private func recoverOneMisplacedItem(retaining savedModes: [String: MenuBarIconMode]) async -> Bool {
+        guard !manualArrangementActive, !automaticRecoveryActive, started, !systemSleeping, !displayReconfiguring else { return false }
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastUserReorderAt >= 2 else {
             lastAutomaticAction["result"] = "deferred-user-reorder"
-            return
+            return false
         }
         guard now - lastTransitionAt >= 1, MenuBarPointerLease.inputIsQuiet else {
             lastAutomaticAction["result"] = "deferred-input"
-            return
+            return false
         }
         let previous = recoveryObservation()
-        do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+        do { try await Task.sleep(for: .milliseconds(250)) } catch { return false }
         await rescan(retaining: savedModes)
-        guard started, !systemSleeping, !Task.isCancelled else { return }
+        guard started, !systemSleeping, !displayReconfiguring, !Task.isCancelled else { return false }
         let current = recoveryObservation()
         guard current.peers.allSatisfy({ $0.windowID != nil }) else {
             lastAutomaticAction["result"] = "deferred-unknown-identity"
-            return
+            return false
         }
         let plan = MenuBarRecoveryPlan.evaluate(previous: previous, current: current,
             visibleOrder: order.filter { savedModes[$0] == .visible },
             eligibleIDs: MenuBarRecoveryPlan.eligibleIDs(configuredIDs: Set(savedModes.keys), peers: current.peers))
         guard case .move(let move) = plan else {
             if case .deferred(let reason) = plan { lastAutomaticAction["result"] = "deferred-" + reason.rawValue }
-            return
+            return false
         }
         let key = "\(move.id):\(move.sourcePID):\(move.sourceWindowID):\(savedModes[move.id]?.rawValue ?? "")"
         let clock = ProcessInfo.processInfo.systemUptime
         var attempts = recoveryAttempts[key] ?? (count: 0, next: 0)
         if attempts.count >= 3, clock >= attempts.next { attempts = (0, 0) }
-        guard clock >= attempts.next else { return }
+        guard clock >= attempts.next else { return false }
         guard MenuBarPointerLease.inputIsQuiet, previous.generation == recoveryEpoch else {
-            lastAutomaticAction["result"] = "deferred-input"; return
+            lastAutomaticAction["result"] = "deferred-input"; return false
         }
         func otherOrder(_ peers: [MenuBarLayoutPeer]) -> [String] {
             peers.filter { $0.id != move.id && abs($0.frame.midY - move.sourcePoint.y) < 2 }
@@ -2091,15 +2227,16 @@ final class MenuBarIconHidingModel {
         movementAttemptCount += 1
         publishLayoutReport()
         do {
+            let holdDelay = attempts.count == 0 ? 0.015 : 0.035
             let milliseconds = try await moveExecutor.perform(sourcePID: move.sourcePID,
                 sourceWindowID: move.sourceWindowID, destinationWindowID: move.destinationWindowID,
-                destinationPoint: move.destinationPoint)
+                destinationPoint: move.destinationPoint, interEventDelay: holdDelay)
             lastAutomaticAction["pointerLeaseMilliseconds"] = String(format: "%.2f", milliseconds)
             // Pointer ownership ended inside perform. Only read/observe now.
             var settledFrame: CGRect?
             for _ in 0..<4 {
                 try await Task.sleep(for: .milliseconds(120))
-                guard started, !systemSleeping, recoveryEpoch == current.generation else { throw CancellationError() }
+                guard started, !systemSleeping, !displayReconfiguring, recoveryEpoch == current.generation else { throw CancellationError() }
                 await rescan(retaining: savedModes)
                 let after = recoveryObservation()
                 guard let peer = after.peers.first(where: { $0.id == move.id }),
@@ -2125,7 +2262,7 @@ final class MenuBarIconHidingModel {
                     recoveryAttempts.removeValue(forKey: key)
                     moveFailedIconIDs.remove(move.id)
                     logger.notice("Automatic item recovery committed: \(move.id, privacy: .public)")
-                    return
+                    return true
                 } else { settledFrame = nil }
             }
             throw NSError(domain: "BinDrive.MenuBar", code: 63,
@@ -2141,6 +2278,7 @@ final class MenuBarIconHidingModel {
             lastAutomaticAction["error"] = error.localizedDescription
             logger.warning("Automatic item recovery deferred: \(error.localizedDescription, privacy: .public)")
         }
+        return false
     }
 
     private func layoutPeers() -> [MenuBarLayoutPeer] {
@@ -2269,26 +2407,42 @@ final class MenuBarIconHidingModel {
         try await operation(latest)
     }
 
+    /// 轮询确认手动拖动结果：快应用 ~100ms 即返回，重负载/Electron 应用最长给足 600ms 避免误回滚。
+    private func waitForLayoutCondition(
+        maxPolls: Int = 6,
+        interval: Duration = .milliseconds(100),
+        condition: () -> Bool
+    ) async throws -> Bool {
+        for _ in 0..<maxPolls {
+            try await Task.sleep(for: interval)
+            try Task.checkCancellation()
+            await rescan(retaining: modes)
+            if condition() { return true }
+        }
+        return false
+    }
+
     /// 可见项必须在 BinDrive 右侧；左侧属于隔离区，重建边界后会再次隐藏。
     private func performShowDrag(_ icon: ManagedMenuBarIcon) async throws {
         do {
-            try await showDragOnce(icon)
+            try await showDragOnce(icon, interEventDelay: 0.015)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            // 主项窗口可能在准备期间被重建；刷新后再试一次。
+            // 主项窗口可能在准备期间被重建或目标主线程短暂繁忙；刷新后拉长 down→up 保持时间再试一次。
             await rescan(retaining: modes)
             guard started, let latest = icons.first(where: { $0.id == icon.id }) else { throw error }
-            try await showDragOnce(latest)
+            try await showDragOnce(latest, interEventDelay: 0.035)
         }
     }
 
-    private func showDragOnce(_ icon: ManagedMenuBarIcon) async throws {
-        try await moveMenuBarWindow(iconID: icon.id, target: .visibleZone)
-        try await Task.sleep(for: .milliseconds(300))
-        await rescan(retaining: modes)
-        guard let moved = icons.first(where: { $0.id == icon.id }),
-              !Self.isInHiddenZone(moved.frame) else {
+    private func showDragOnce(_ icon: ManagedMenuBarIcon, interEventDelay: Double = 0.015) async throws {
+        try await moveMenuBarWindow(iconID: icon.id, target: .visibleZone, interEventDelay: interEventDelay)
+        let settled = try await waitForLayoutCondition {
+            guard let moved = self.icons.first(where: { $0.id == icon.id }) else { return false }
+            return !Self.isInHiddenZone(moved.frame)
+        }
+        guard settled else {
             throw NSError(domain: "BinDrive.MenuBar", code: 4, userInfo: [NSLocalizedDescriptionKey: "系统没有接受本次图标移动"])
         }
     }
@@ -2297,15 +2451,20 @@ final class MenuBarIconHidingModel {
     /// 折叠锚点窗口内。锚点尚未折叠时退化为“先落锚点左侧、由折叠推入”。
     private func performHideDrag(_ icon: ManagedMenuBarIcon) async throws {
         if let anchorID = ownAnchorWindowID(), let frame = MenuBarWindowBridge.frame(for: anchorID), frame.width > 100 {
-            do {
-                try await moveMenuBarWindow(iconID: icon.id, target: .insideAnchor)
-                try await Task.sleep(for: .milliseconds(300))
-                await rescan(retaining: modes)
-                if let moved = icons.first(where: { $0.id == icon.id }), Self.isInHiddenZone(moved.frame) { return }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                logger.info("Hidden drop for \(icon.id, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+            for delay in [0.015, 0.035] {
+                do {
+                    try await moveMenuBarWindow(iconID: icon.id, target: .insideAnchor, interEventDelay: delay)
+                    let settled = try await waitForLayoutCondition {
+                        guard let moved = self.icons.first(where: { $0.id == icon.id }) else { return false }
+                        return Self.isInHiddenZone(moved.frame)
+                    }
+                    if settled { return }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    logger.info("Hidden drop for \(icon.id, privacy: .public) (delay=\(delay)) failed: \(error.localizedDescription, privacy: .public)")
+                    if delay == 0.015 { continue }
+                }
             }
         }
         // 退化路径：锚点以 18 点出现在可见区最左，图标落到它左侧，
@@ -2321,13 +2480,14 @@ final class MenuBarIconHidingModel {
             }
         }
         try await Task.sleep(for: .milliseconds(180))
-        try await moveMenuBarWindow(iconID: icon.id, target: .beforeAnchor)
-        try await Task.sleep(for: .milliseconds(300))
+        try await moveMenuBarWindow(iconID: icon.id, target: .beforeAnchor, interEventDelay: 0.035)
+        try await Task.sleep(for: .milliseconds(200))
         anchorController.collapse()
-        try? await Task.sleep(for: .milliseconds(200))
-        await rescan(retaining: modes)
-        guard let moved = icons.first(where: { $0.id == icon.id }),
-              Self.isInHiddenZone(moved.frame) else {
+        let settled = try await waitForLayoutCondition {
+            guard let moved = self.icons.first(where: { $0.id == icon.id }) else { return false }
+            return Self.isInHiddenZone(moved.frame)
+        }
+        guard settled else {
             throw NSError(domain: "BinDrive.MenuBar", code: 4, userInfo: [NSLocalizedDescriptionKey: "系统没有接受本次图标移动"])
         }
         completed = true
@@ -2349,43 +2509,168 @@ final class MenuBarIconHidingModel {
 
     private enum ManualDrop { case visibleZone, visibleOrder, insideAnchor, beforeAnchor }
 
-    private func moveMenuBarWindow(iconID: String, target: ManualDrop) async throws {
-        guard manualArrangementActive else { throw CancellationError() }
-        let deadline = ContinuousClock.now + .seconds(2)
-        while !MenuBarPointerLease.inputIsQuiet {
-            guard ContinuousClock.now < deadline else { throw CancellationError() }
-            try await Task.sleep(for: .milliseconds(40))
+    struct ManualMoveCandidate: Equatable, Sendable {
+        let source: MenuBarWindowReference
+        let destination: MenuBarWindowReference
+        let x: CGFloat
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.source.windowID == rhs.source.windowID
+                && lhs.source.ownerPID == rhs.source.ownerPID
+                && lhs.source.frame == rhs.source.frame
+                && lhs.destination.windowID == rhs.destination.windowID
+                && lhs.destination.ownerPID == rhs.destination.ownerPID
+                && lhs.destination.frame == rhs.destination.frame
+                && lhs.x == rhs.x
         }
+    }
+
+    /// Runs read-only geometry settling before waiting for quiet pointer input,
+    /// and retries cleanly if normal post-drop trackpad/mouse motion yields the
+    /// pointer lease before or during the synthetic drag.
+    static func performManualMoveWithQuietRetry(
+        overallTimeout: Duration = .seconds(6),
+        settleInterval: Duration = .milliseconds(65),
+        quietPollInterval: Duration = .milliseconds(35),
+        isStillActive: () -> Bool,
+        isInputQuiet: () -> Bool,
+        onWaitingForQuiet: () -> Void = {},
+        sampleCandidate: () -> ManualMoveCandidate?,
+        executeMove: (ManualMoveCandidate) async throws -> Void
+    ) async throws {
+        let clock = ContinuousClock()
+        let overallDeadline = clock.now + overallTimeout
+        var previous: ManualMoveCandidate?
+        var waitingNotified = false
+        var waitingStartedAt: ContinuousClock.Instant?
+
+        while clock.now < overallDeadline {
+            try Task.checkCancellation()
+            guard isStillActive() else { throw CancellationError() }
+
+            // 1. Settle read-only window geometry (never fails on cursor motion).
+            let settleDeadline = min(overallDeadline, clock.now + .seconds(1))
+            var settled: ManualMoveCandidate?
+            while clock.now < settleDeadline {
+                try Task.checkCancellation()
+                guard isStillActive() else { throw CancellationError() }
+                if let candidate = sampleCandidate() {
+                    if let old = previous, old == candidate {
+                        settled = candidate
+                        break
+                    }
+                    previous = candidate
+                } else {
+                    previous = nil
+                }
+                try await Task.sleep(for: settleInterval)
+            }
+            guard settled != nil else {
+                throw NSError(
+                    domain: "BinDrive.MenuBar",
+                    code: 52,
+                    userInfo: [NSLocalizedDescriptionKey: "菜单栏位置尚未稳定，未能确认排序落点"]
+                )
+            }
+
+            // 2. Wait for brief quiet input right before acquiring the pointer.
+            while !isInputQuiet() {
+                try Task.checkCancellation()
+                guard isStillActive() else { throw CancellationError() }
+                if clock.now >= overallDeadline {
+                    throw NSError(
+                        domain: "BinDrive.MenuBar",
+                        code: 54,
+                        userInfo: [NSLocalizedDescriptionKey: "鼠标正在移动，松手稍停后再试"]
+                    )
+                }
+                let startedAt = waitingStartedAt ?? clock.now
+                waitingStartedAt = startedAt
+                if !waitingNotified, clock.now - startedAt >= .milliseconds(450) {
+                    waitingNotified = true
+                    onWaitingForQuiet()
+                }
+                try await Task.sleep(for: quietPollInterval)
+            }
+
+            // 3. Synchronously re-sample geometry right after quiet input so
+            // there is no async AX-rescan gap before pointer acquisition.
+            guard let fresh = sampleCandidate() else {
+                previous = nil
+                continue
+            }
+            if fresh != settled {
+                previous = fresh
+                continue
+            }
+
+            // 4. Execute synthetic drag; retry if hardware pointer input yielded it.
+            do {
+                try await executeMove(fresh)
+                return
+            } catch is CancellationError {
+                try Task.checkCancellation()
+                guard isStillActive() else { throw CancellationError() }
+                previous = nil
+                if clock.now >= overallDeadline {
+                    throw NSError(
+                        domain: "BinDrive.MenuBar",
+                        code: 54,
+                        userInfo: [NSLocalizedDescriptionKey: "鼠标正在移动，松手稍停后再试"]
+                    )
+                }
+                try await Task.sleep(for: quietPollInterval)
+            }
+        }
+        throw NSError(
+            domain: "BinDrive.MenuBar",
+            code: 54,
+            userInfo: [NSLocalizedDescriptionKey: "鼠标正在移动，松手稍停后再试"]
+        )
+    }
+
+    private func moveMenuBarWindow(iconID: String, target: ManualDrop, interEventDelay: Double = 0.015) async throws {
+        guard manualArrangementActive, !systemSleeping, !displayReconfiguring else { throw CancellationError() }
+        // Run read-only AX rescan immediately after drop (in parallel with
+        // the user lifting their finger) rather than after waiting for quiet input.
         await rescan(retaining: modes)
         try Task.checkCancellation()
-        guard manualArrangementActive, !systemSleeping else { throw CancellationError() }
+        guard manualArrangementActive, !systemSleeping, !displayReconfiguring else { throw CancellationError() }
         guard let icon = icons.first(where: { $0.id == iconID }) else {
             throw NSError(domain: "BinDrive.MenuBar", code: 51, userInfo: [NSLocalizedDescriptionKey: "待移动图标已退出"])
         }
-        var previous: (source: MenuBarWindowReference, destination: MenuBarWindowReference, x: CGFloat)?
-        let settleDeadline = ContinuousClock.now + .seconds(1)
-        repeat {
-            let windows = MenuBarWindowBridge.windows()
-            if let source = windows.first(where: { $0.windowID == icon.windowID && $0.ownerPID == icon.ownerPID }),
-               let (destination, x) = manualDestination(for: target, iconID: iconID, windows: windows),
-               MenuBarWindowBridge.sharesMenuRow(source.frame, destination.frame) {
-                if let old = previous, old.source.frame == source.frame,
-                   old.destination.windowID == destination.windowID, old.destination.ownerPID == destination.ownerPID,
-                   old.destination.frame == destination.frame, old.x == x {
-                    movementAttemptCount += 1
-                    _ = try await moveExecutor.perform(sourcePID: source.ownerPID, sourceWindowID: source.windowID,
-                        destinationWindowID: destination.windowID, destinationPoint: CGPoint(x: x, y: destination.frame.midY),
-                        expectedDestination: destination)
-                    return
+        try await Self.performManualMoveWithQuietRetry(
+            isStillActive: { [weak self] in
+                guard let self else { return false }
+                return self.started && self.manualArrangementActive && !self.systemSleeping && !self.displayReconfiguring
+            },
+            isInputQuiet: { MenuBarPointerLease.inputIsQuiet },
+            onWaitingForQuiet: { [weak self] in
+                self?.statusMessage = "等待鼠标静止后完成移动…"
+            },
+            sampleCandidate: { [weak self] in
+                guard let self else { return nil }
+                let windows = MenuBarWindowBridge.windows()
+                guard let source = windows.first(where: { $0.windowID == icon.windowID && $0.ownerPID == icon.ownerPID }),
+                      let (destination, x) = self.manualDestination(for: target, iconID: iconID, windows: windows),
+                      MenuBarWindowBridge.sharesMenuRow(source.frame, destination.frame) else {
+                    return nil
                 }
-                previous = (source, destination, x)
-            } else {
-                previous = nil
+                return ManualMoveCandidate(source: source, destination: destination, x: x)
+            },
+            executeMove: { [weak self] candidate in
+                guard let self else { throw CancellationError() }
+                self.movementAttemptCount += 1
+                _ = try await self.moveExecutor.perform(
+                    sourcePID: candidate.source.ownerPID,
+                    sourceWindowID: candidate.source.windowID,
+                    destinationWindowID: candidate.destination.windowID,
+                    destinationPoint: CGPoint(x: candidate.x, y: candidate.destination.frame.midY),
+                    expectedDestination: candidate.destination,
+                    interEventDelay: interEventDelay
+                )
             }
-            try await Task.sleep(for: .milliseconds(65))
-            guard manualArrangementActive, !systemSleeping, MenuBarPointerLease.inputIsQuiet else { throw CancellationError() }
-        } while ContinuousClock.now < settleDeadline
-        throw NSError(domain: "BinDrive.MenuBar", code: 52, userInfo: [NSLocalizedDescriptionKey: "菜单栏位置尚未稳定，未能确认排序落点"])
+        )
     }
 
     private func manualDestination(for target: ManualDrop, iconID: String,
@@ -2565,6 +2850,7 @@ final class MenuBarIconHidingModel {
         let predecessor = preferenceWork
         let expectedPosition = Self.expectedPreferredPosition(for: icon.frame)
         let positions = Self.orderPositions(order: order, modes: modes)
+        let appItemCount = icons.filter { $0.bundleIdentifier == icon.bundleIdentifier }.count
         let work = Task { @MainActor in
             await predecessor?.value
             let stored = self.positionPreferences[icon.id]
@@ -2572,7 +2858,8 @@ final class MenuBarIconHidingModel {
                 Self.writeResolvedPreferredPosition(
                     for: icon, mode: mode, previousMode: previousMode,
                     storedRecord: stored, expectedPosition: expectedPosition,
-                    orderIndex: positions[icon.id]?.index, orderCount: positions[icon.id]?.count ?? 0
+                    orderIndex: positions[icon.id]?.index, orderCount: positions[icon.id]?.count ?? 0,
+                    appItemCount: appItemCount
                 )
             }.value
             if let record = result.record {
@@ -2592,7 +2879,8 @@ final class MenuBarIconHidingModel {
         storedRecord: MenuBarPositionPreferenceRecord?,
         expectedPosition: Double,
         orderIndex: Int?,
-        orderCount: Int
+        orderCount: Int,
+        appItemCount: Int
     ) -> (record: MenuBarPositionPreferenceRecord?, success: Bool) {
         guard !icon.bundleIdentifier.hasPrefix("pid."),
               !MenuBarLayoutHealth.isFixedSystemItem(id: icon.id) else { return (nil, false) }
@@ -2603,14 +2891,24 @@ final class MenuBarIconHidingModel {
             applicationIdentifier: icon.bundleIdentifier,
             containerPath: containerPath
         )
-        if record == nil
-            || record?.containerPath != containerPath
-            || domain[record?.key ?? ""] == nil
-            || (icon.windowTitle.hasPrefix("Item-") && record?.key != "NSStatusItem Preferred Position " + icon.windowTitle) {
+        let shouldResolveKey: Bool
+        if let existing = record {
+            shouldResolveKey = existing.containerPath != containerPath
+                || MenuBarPositionBands.shouldInvalidateStoredPreferredKey(
+                    storedKey: existing.key,
+                    windowTitle: icon.windowTitle,
+                    domain: domain,
+                    appItemCount: appItemCount
+                )
+        } else {
+            shouldResolveKey = true
+        }
+        if shouldResolveKey {
             guard let key = MenuBarPositionBands.preferredPositionKey(
                 windowTitle: icon.windowTitle,
                 domain: domain,
-                expectedPosition: expectedPosition
+                expectedPosition: expectedPosition,
+                appItemCount: appItemCount
             ) else {
                 logger.error("Unable to resolve preferred-position key for \(icon.id, privacy: .public)")
                 return (nil, false)

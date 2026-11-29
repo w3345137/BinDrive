@@ -41,6 +41,28 @@ final class MenuBarPointerMotionTests: XCTestCase {
         motion.move(dx: 2, dy: .infinity)
         XCTAssertEqual(motion.end(), CGPoint(x: -400, y: 20))
     }
+
+    func testPassiveMouseMovedMicroJitterIsAbsorbedWhileActiveEventsYield() {
+        var motion = MenuBarPointerMotion(location: CGPoint(x: 300, y: 300))
+        motion.consume(type: .mouseMoved, dx: 3, dy: -4)
+        XCTAssertEqual(motion.cumulativeDistance, 5, accuracy: 0.001)
+        XCTAssertTrue(MenuBarPointerMotion.shouldAbsorbEvent(type: .mouseMoved, cumulativeDistance: motion.cumulativeDistance))
+
+        // Deliberate large cursor sweep (> 60pt) must yield immediately.
+        motion.consume(type: .mouseMoved, dx: 60, dy: 0)
+        XCTAssertFalse(MenuBarPointerMotion.shouldAbsorbEvent(type: .mouseMoved, cumulativeDistance: motion.cumulativeDistance))
+        XCTAssertEqual(motion.end(), CGPoint(x: 363, y: 296))
+
+        // Real clicks, drags, keyboard, and scroll events ALWAYS yield immediately.
+        let activeEvents: [CGEventType] = [
+            .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+            .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+            .keyDown, .keyUp, .flagsChanged, .scrollWheel
+        ]
+        for type in activeEvents {
+            XCTAssertFalse(MenuBarPointerMotion.shouldAbsorbEvent(type: type, cumulativeDistance: 0))
+        }
+    }
 }
 
 final class MenuBarPhysicalInputGateTests: XCTestCase {

@@ -53,7 +53,21 @@
 				<string>com.apple.icon-decoration.badge</string>
 			</array>
 			<key>UTTypeDescription</key>
-			<string>已下载到本机</string>
+			<string>始终保留在此设备上</string>
+			<key>UTTypeGlyphName</key>
+			<string>BinDrivePinnedBadge</string>
+			<key>UTTypeIconFile</key>
+			<string>BinDrivePinnedBadge.icns</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.workbuddy.bindrive.icon-decoration.badge.pinned</string>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>com.apple.icon-decoration.badge</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>临时已下载</string>
 			<key>UTTypeGlyphName</key>
 			<string>BinDriveLocalBadge</string>
 			<key>UTTypeIconFile</key>

@@ -8,6 +8,7 @@ struct MenuBarMoveRequest: Sendable {
     let destinationPoint: CGPoint
     let screens: [CGRect]
     var expectedDestination: MenuBarWindowReference? = nil
+    var interEventDelay: Double = 0.015
 }
 
 protocol MenuBarPointerGuard: AnyObject {
@@ -66,7 +67,8 @@ final class MenuBarMoveExecutor {
 
     func perform(sourcePID: pid_t, sourceWindowID: CGWindowID,
                  destinationWindowID: CGWindowID, destinationPoint: CGPoint,
-                 expectedDestination: MenuBarWindowReference? = nil) async throws -> Double {
+                 expectedDestination: MenuBarWindowReference? = nil,
+                 interEventDelay: Double = 0.015) async throws -> Double {
         try Task.checkCancellation()
         guard activeCancellation == nil else {
             throw NSError(domain: "BinDrive.MenuBar", code: 65,
@@ -78,7 +80,8 @@ final class MenuBarMoveExecutor {
             return CGDisplayBounds(number.uint32Value)
         }
         let request = MenuBarMoveRequest(sourcePID: sourcePID, sourceWindowID: sourceWindowID,
-            destinationWindowID: destinationWindowID, destinationPoint: destinationPoint, screens: screens, expectedDestination: expectedDestination)
+            destinationWindowID: destinationWindowID, destinationPoint: destinationPoint, screens: screens,
+            expectedDestination: expectedDestination, interEventDelay: interEventDelay)
         let cancellation = MenuBarMoveCancellation()
         activeCancellation = cancellation
         defer { activeCancellation = nil }
@@ -151,7 +154,8 @@ enum MenuBarMoveTransaction {
             try driver.deliver(down, to: pid, cancellation: cancellation)
             try cancellation.check()
             try lease.check()
-            try MenuBarEventLoop.wait(seconds: 0.015, cancellation: cancellation)
+            let holdSeconds = min(0.080, max(0.010, request.interEventDelay))
+            try MenuBarEventLoop.wait(seconds: holdSeconds, cancellation: cancellation)
             try lease.check()
             guard driver.reference(for: window)?.ownerPID == pid,
                   let currentDestination = driver.reference(for: request.destinationWindowID),

@@ -258,8 +258,16 @@ final class FileProviderContractTests: XCTestCase {
         XCTAssertEqual(item(.cloudOnly).contentPolicy, .downloadLazilyAndEvictOnRemoteUpdate)
     }
 
-    func testTemporaryAndPinnedDownloadsBothHaveLocalBadges() {
-        XCTAssertEqual(item(.availableEvictable, local: true).decorations, item(.keepDownloaded, local: true).decorations)
+    func testTemporaryAndPinnedDownloadsHaveDistinctLocalAndPinnedBadges() {
+        XCTAssertEqual(
+            item(.availableEvictable, local: true).decorations,
+            [NSFileProviderItemDecorationIdentifier(rawValue: "com.workbuddy.bindrive.fileprovider.v4.local")]
+        )
+        XCTAssertEqual(
+            item(.keepDownloaded, local: true).decorations,
+            [NSFileProviderItemDecorationIdentifier(rawValue: "com.workbuddy.bindrive.fileprovider.v5.pinned")]
+        )
+        XCTAssertNotEqual(item(.availableEvictable, local: true).decorations, item(.keepDownloaded, local: true).decorations)
         XCTAssertNotEqual(item(.keepDownloaded).contentPolicy.rawValue, 3)
         XCTAssertEqual(item(.keepDownloaded, local: true).contentPolicy.rawValue, 3)
         XCTAssertNotEqual(item(.keepDownloaded, folder: true).contentPolicy.rawValue, 3)
@@ -531,7 +539,8 @@ final class FileProviderContractTests: XCTestCase {
         let extensionInfo = try XCTUnwrap(info["NSExtension"] as? [String: Any])
         let actions = try XCTUnwrap(extensionInfo["NSExtensionFileProviderActions"] as? [[String: Any]])
         let rules = actions.compactMap { $0["NSExtensionFileProviderActionActivationRule"] as? String }
-        XCTAssertEqual(rules.count, 2)
+        XCTAssertEqual(rules.count, 3)
+        XCTAssertTrue(rules.contains { $0.contains("bindriveCanDownload") })
         XCTAssertTrue(rules.contains { $0.contains("bindriveCanPin") })
         XCTAssertTrue(rules.contains { $0.contains("bindriveCanRelease") })
         XCTAssertFalse(rules.contains { $0.contains("$item.isTrashed == NO ).@count") && !$0.contains("bindriveCan") })
@@ -543,21 +552,24 @@ final class FileProviderContractTests: XCTestCase {
             let data = try Data(contentsOf: root.appendingPathComponent("Configuration/" + file))
             let info = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
             let declarations = try XCTUnwrap(info["UTExportedTypeDeclarations"] as? [[String: Any]])
-            let exported = try XCTUnwrap(declarations.first { $0["UTTypeIdentifier"] as? String == "com.workbuddy.bindrive.icon-decoration.badge.local" })
-            XCTAssertEqual(exported["UTTypeConformsTo"] as? [String], ["com.apple.icon-decoration.badge"])
-            // 两种声明方式都支持：优先 .icns（Finder 角标历史实现），
-            // 否则回落到资源目录里的模板图。
-            if let iconFile = exported["UTTypeIconFile"] as? String {
-                let candidates = [
-                    root.appendingPathComponent("Resources/FileProvider/" + iconFile),
-                    root.appendingPathComponent("Resources/" + iconFile),
-                ]
-                XCTAssertTrue(candidates.contains { FileManager.default.fileExists(atPath: $0.path) },
-                              "缺少徽标图标：\(iconFile)")
-            } else {
-                let glyph = try XCTUnwrap(exported["UTTypeGlyphName"] as? String)
-                let imageset = root.appendingPathComponent("Resources/Assets.xcassets/\(glyph).imageset/Contents.json")
-                XCTAssertTrue(FileManager.default.fileExists(atPath: imageset.path), "缺少徽标资源：\(glyph)")
+            for badgeID in [
+                "com.workbuddy.bindrive.icon-decoration.badge.local",
+                "com.workbuddy.bindrive.icon-decoration.badge.pinned",
+            ] {
+                let exported = try XCTUnwrap(declarations.first { $0["UTTypeIdentifier"] as? String == badgeID })
+                XCTAssertEqual(exported["UTTypeConformsTo"] as? [String], ["com.apple.icon-decoration.badge"])
+                if let iconFile = exported["UTTypeIconFile"] as? String {
+                    let candidates = [
+                        root.appendingPathComponent("Resources/FileProvider/" + iconFile),
+                        root.appendingPathComponent("Resources/" + iconFile),
+                    ]
+                    XCTAssertTrue(candidates.contains { FileManager.default.fileExists(atPath: $0.path) },
+                                  "缺少徽标图标：\(iconFile)")
+                } else {
+                    let glyph = try XCTUnwrap(exported["UTTypeGlyphName"] as? String)
+                    let imageset = root.appendingPathComponent("Resources/Assets.xcassets/\(glyph).imageset/Contents.json")
+                    XCTAssertTrue(FileManager.default.fileExists(atPath: imageset.path), "缺少徽标资源：\(glyph)")
+                }
             }
         }
     }
@@ -724,5 +736,176 @@ extension FileProviderContractTests {
         XCTAssertTrue(completion.value(nil, [], false, URLError(.timedOut)))
         XCTAssertFalse(completion.value(nil, [], false, nil))
         XCTAssertEqual(delivered, 1)
+    }
+
+    func testThreeWayAvailabilityActionsAndPinnedVsLocalBadges() {
+        let cloudFile = FileProviderItem(
+            identifier: .init("f-cloud"), parentIdentifier: .rootContainer,
+            filename: "a.pdf", contentType: .pdf, version: "v1",
+            policy: .cloudOnly, isLocallyComplete: false
+        )
+        XCTAssertEqual(cloudFile.userInfo?["bindriveCanDownload"] as? Bool, true)
+        XCTAssertEqual(cloudFile.userInfo?["bindriveCanPin"] as? Bool, true)
+        XCTAssertEqual(cloudFile.userInfo?["bindriveCanRelease"] as? Bool, false)
+        XCTAssertNil(cloudFile.decorations)
+
+        let tempLocal = FileProviderItem(
+            identifier: .init("f-temp"), parentIdentifier: .rootContainer,
+            filename: "b.pdf", contentType: .pdf, version: "v1",
+            policy: .availableEvictable, isLocallyComplete: true
+        )
+        XCTAssertEqual(tempLocal.userInfo?["bindriveCanDownload"] as? Bool, false)
+        XCTAssertEqual(tempLocal.userInfo?["bindriveCanPin"] as? Bool, true)
+        XCTAssertEqual(tempLocal.userInfo?["bindriveCanRelease"] as? Bool, true)
+        XCTAssertEqual(tempLocal.decorations?.map(\.rawValue), ["com.workbuddy.bindrive.fileprovider.v4.local"])
+
+        let pinnedLocal = FileProviderItem(
+            identifier: .init("f-pin"), parentIdentifier: .rootContainer,
+            filename: "c.pdf", contentType: .pdf, version: "v1",
+            policy: .keepDownloaded, isLocallyComplete: true
+        )
+        XCTAssertEqual(pinnedLocal.userInfo?["bindriveCanDownload"] as? Bool, false)
+        XCTAssertEqual(pinnedLocal.userInfo?["bindriveCanPin"] as? Bool, false)
+        XCTAssertEqual(pinnedLocal.userInfo?["bindriveCanRelease"] as? Bool, true)
+        XCTAssertEqual(pinnedLocal.decorations?.map(\.rawValue), ["com.workbuddy.bindrive.fileprovider.v5.pinned"])
+
+        let pinnedFolder = FileProviderItem(
+            identifier: .init("dir-pin"), parentIdentifier: .rootContainer,
+            filename: "PinnedDir", contentType: .folder, version: "v1",
+            policy: .keepDownloaded, isLocallyComplete: false
+        )
+        XCTAssertEqual(pinnedFolder.decorations?.map(\.rawValue), ["com.workbuddy.bindrive.fileprovider.v5.pinned"])
+    }
+
+    func testFetchCompletionOnceGuardAndFlightCoordinatorDedup() async throws {
+        var delivered = 0
+        let completion = FileProviderFetchCompletion { _, _, _ in delivered += 1 }
+        XCTAssertTrue(completion.value(nil, nil, URLError(.cancelled)))
+        XCTAssertFalse(completion.value(nil, nil, nil))
+        XCTAssertEqual(delivered, 1)
+
+        let coordinator = FileProviderFetchFlightCoordinator()
+        let key = FileProviderFetchFlightCoordinator.Key(itemID: "item-1", versionKey: "v1")
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let leaderURL = tempDir.appendingPathComponent("leader.bin")
+        let followerURL = tempDir.appendingPathComponent("follower.bin")
+        let leaderRole = try await coordinator.join(key: key, destinationURL: leaderURL)
+        guard case .leader = leaderRole else { return XCTFail("First caller must be leader") }
+
+        let followerTask = Task {
+            try await coordinator.join(key: key, destinationURL: followerURL)
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        try Data("hello-nas".utf8).write(to: leaderURL)
+        await coordinator.finishSuccess(key: key, sourceURL: leaderURL)
+
+        let followerRole = try await followerTask.value
+        guard case .follower(let url) = followerRole else { return XCTFail("Second caller must be follower") }
+        XCTAssertEqual(url, followerURL)
+        XCTAssertEqual(try Data(contentsOf: followerURL), Data("hello-nas".utf8))
+    }
+
+    func testPersistedMaterializedAnchorDownloadNowAndAutoReleaseRules() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let dbURL = tempDir.appendingPathComponent("meta.sqlite")
+
+        let store = try await MetadataStore.open(databaseURL: dbURL)
+        let root = RemoteDriveItem(
+            id: "nas-root", parentID: nil, name: "BinDrive", relativePath: "",
+            isFolder: true, isRoot: true, isDeleted: false, size: 0,
+            modifiedAt: nil, eTag: "r1", cTag: "r1", quickXorHash: nil, availabilityPolicy: .cloudOnly
+        )
+        let pinnedFolder = RemoteDriveItem(
+            id: "dir-pin", parentID: "nas-root", name: "Pinned", relativePath: "Pinned",
+            isFolder: true, isRoot: false, isDeleted: false, size: 0,
+            modifiedAt: nil, eTag: "d1", cTag: "d1", quickXorHash: nil, availabilityPolicy: .cloudOnly
+        )
+        let cloudFolder = RemoteDriveItem(
+            id: "dir-cloud", parentID: "nas-root", name: "Cloud", relativePath: "Cloud",
+            isFolder: true, isRoot: false, isDeleted: false, size: 0,
+            modifiedAt: nil, eTag: "d2", cTag: "d2", quickXorHash: nil, availabilityPolicy: .cloudOnly
+        )
+        let cloudFile = RemoteDriveItem(
+            id: "file-cloud", parentID: "dir-cloud", name: "doc.pdf", relativePath: "Cloud/doc.pdf",
+            isFolder: false, isRoot: false, isDeleted: false, size: 100,
+            modifiedAt: nil, eTag: "f1", cTag: "f1", quickXorHash: nil, availabilityPolicy: .cloudOnly
+        )
+        try await store.beginRefresh(copyCurrentSnapshot: false)
+        try await store.ingestIntoStaging([root, pinnedFolder, cloudFolder, cloudFile])
+        _ = try await store.commitRefresh(deltaLink: URL(string: "bindrive-nas://test")!, rootID: "nas-root")
+        try await store.setUserAvailabilityPolicy(itemIDs: ["dir-pin"], policy: .keepDownloaded)
+
+        // 1. DownloadNow on a cloud-only file sets availableEvictable without pinning.
+        try await store.setUserAvailabilityPolicy(itemIDs: ["file-cloud"], policy: .availableEvictable)
+        let downloaded = try await store.item(id: "file-cloud")
+        XCTAssertEqual(downloaded?.availabilityPolicy, .availableEvictable)
+        let pendingKeep = try await store.pendingKeepDownloadedActionIDs()
+        XCTAssertTrue(pendingKeep.contains("file-cloud"))
+
+        // 2. Materialized anchor persists across reopen and clears cleanly.
+        let anchorBytes = Data([0x0A, 0x0B, 0x0C])
+        let oldTime = Date(timeIntervalSince1970: 1_000)
+        _ = try await store.replaceLocalMaterializedSet(
+            fileIDs: ["file-cloud"], directoryIDs: ["dir-cloud"],
+            observedAt: oldTime, anchorData: anchorBytes
+        )
+        let reopened = try await MetadataStore.open(databaseURL: dbURL)
+        let persisted = try await reopened.persistedMaterializedSetState()
+        XCTAssertEqual(persisted.anchorData, anchorBytes)
+        XCTAssertEqual(persisted.fileIDs, ["file-cloud"])
+        XCTAssertEqual(persisted.directoryIDs, ["dir-cloud"])
+
+        // 3. Idle temporary local candidates include old non-pinned file and skip pinned files.
+        let pinnedFile = RemoteDriveItem(
+            id: "file-pin", parentID: "dir-pin", name: "keep.txt", relativePath: "Pinned/keep.txt",
+            isFolder: false, isRoot: false, isDeleted: false, size: 50,
+            modifiedAt: nil, eTag: "p1", cTag: "p1", quickXorHash: nil, availabilityPolicy: .cloudOnly
+        )
+        try await reopened.applyRemoteCreation(
+            pinnedFile,
+            completingTransferID: "t-pin",
+            autoReleaseUploadedInCloudOnlyFolders: true
+        )
+        let effectivePinned = try await reopened.item(id: "file-pin")
+        XCTAssertEqual(effectivePinned?.availabilityPolicy, .keepDownloaded)
+        let releaseTokenForPinned = try await reopened.availabilityActionToken(itemID: "file-pin", kind: "release")
+        XCTAssertNil(releaseTokenForPinned, "File dragged into keepDownloaded folder must stay pinned")
+
+        // 4. Dragging a new file into a non-pinned folder queues deferred auto-release when enabled.
+        let uploadedToCloud = RemoteDriveItem(
+            id: "file-auto-rel", parentID: "dir-cloud", name: "drop.bin", relativePath: "Cloud/drop.bin",
+            isFolder: false, isRoot: false, isDeleted: false, size: 200,
+            modifiedAt: nil, eTag: "u1", cTag: "u1", quickXorHash: nil, availabilityPolicy: .cloudOnly
+        )
+        try await reopened.applyRemoteCreation(
+            uploadedToCloud,
+            completingTransferID: "t-cloud",
+            autoReleaseUploadedInCloudOnlyFolders: true
+        )
+        let autoReleaseToken = try await reopened.availabilityActionToken(itemID: "file-auto-rel", kind: "release")
+        XCTAssertNotNil(autoReleaseToken, "File dragged into cloud-only folder must queue auto-release")
+
+        // 5. Idle candidate query selects old temporary local file and never selects pinned file.
+        let keepToken = try await reopened.availabilityActionToken(itemID: "file-cloud", kind: "keep")
+        try await reopened.completeKeepDownloadedAction(itemID: "file-cloud", token: try XCTUnwrap(keepToken))
+        _ = try await reopened.replaceLocalMaterializedSet(
+            fileIDs: ["file-cloud", "file-pin"], directoryIDs: ["dir-cloud", "dir-pin"],
+            observedAt: oldTime, anchorData: anchorBytes
+        )
+        let idle = try await reopened.idleTemporaryLocalCandidates(olderThan: Date(timeIntervalSince1970: 2_000))
+        XCTAssertEqual(idle.map(\.id), ["file-cloud"])
+
+        try await reopened.touchLocalMaterializedObservedAt(itemID: "file-cloud", observedAt: Date(timeIntervalSince1970: 5_000))
+        let idleAfterTouch = try await reopened.idleTemporaryLocalCandidates(olderThan: Date(timeIntervalSince1970: 2_000))
+        XCTAssertTrue(idleAfterTouch.isEmpty)
+
+        try await reopened.clearPersistedMaterializedAnchor()
+        let cleared = try await reopened.persistedMaterializedSetState()
+        XCTAssertNil(cleared.anchorData)
     }
 }

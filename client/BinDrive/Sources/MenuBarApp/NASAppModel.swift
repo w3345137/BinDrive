@@ -1072,6 +1072,7 @@ final class AppModel {
             // reconnect and blocked Finder's first-open directory view.
             await refreshIncompletePinnedContentPolicies(store: store)
             await refreshCloudOnlyDownloadPolicy(store: store)
+            await refreshPinnedBadgeMigration(store: store)
             startKeepDownloadedDiscovery(service: service, store: store)
             startNASManifestRefresh(service: service, store: store)
             startClientIndexDiscovery(service: service, store: store)

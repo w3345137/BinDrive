@@ -221,6 +221,8 @@ struct MenuContentView: View {
     @State private var showingDeveloper = false
     @State private var stripDragging = false
     @State private var nasOnboarding = NASOnboardingModel()
+    @State private var autoReleaseUploaded = LocalAvailabilityPreferences.autoReleaseUploadedInCloudOnlyFolders
+    @State private var tempAutoReleaseDays = LocalAvailabilityPreferences.temporaryDownloadAutoReleaseDays
     @State private var editingNASConfiguration = false
     @State private var showMobilePairing = false
     @State private var showRemoteAccessPopover = false
@@ -419,6 +421,7 @@ struct MenuContentView: View {
                 VStack(spacing: 10) {
                     nasHeader
                     nasStorageStrip
+                    nasStoragePolicyBar
                     if hasNASAlertBanner {
                         nasAlertBanner
                     }
@@ -626,6 +629,53 @@ struct MenuContentView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+        .lightModernCard(cornerRadius: 10)
+    }
+
+    private var nasStoragePolicyBar: some View {
+        HStack(spacing: 10) {
+            Toggle(isOn: Binding(
+                get: { autoReleaseUploaded },
+                set: { newValue in
+                    autoReleaseUploaded = newValue
+                    LocalAvailabilityPreferences.autoReleaseUploadedInCloudOnlyFolders = newValue
+                }
+            )) {
+                Text("非保留目录上传后自动释放")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .toggleStyle(.checkbox)
+            .controlSize(.mini)
+            .help("拖入未设置“始终保留”的文件夹时，上传确认完成后自动释放本地空间；已设为“始终保留”的文件夹内新文件会永久保留本地")
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 4) {
+                Text("临时副本")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Picker("", selection: Binding(
+                    get: { tempAutoReleaseDays },
+                    set: { newValue in
+                        tempAutoReleaseDays = newValue
+                        LocalAvailabilityPreferences.temporaryDownloadAutoReleaseDays = newValue
+                    }
+                )) {
+                    Text("不自动释放").tag(0)
+                    Text("7 天释放").tag(7)
+                    Text("14 天释放").tag(14)
+                    Text("30 天释放").tag(30)
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .controlSize(.mini)
+                .frame(width: 82)
+            }
+            .help("双击打开或右键“立即下载”的临时副本，超过设定天数未访问后自动回到云端；“始终保留在此设备上”的项目永不自动释放")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
         .lightModernCard(cornerRadius: 10)
     }
 

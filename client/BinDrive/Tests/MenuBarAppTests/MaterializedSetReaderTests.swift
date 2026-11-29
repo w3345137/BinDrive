@@ -64,6 +64,33 @@ final class MaterializedSetReaderTests: XCTestCase {
         let recovered = try await tracker.read()
         XCTAssertEqual(recovered, first)
         XCTAssertEqual(source.fullCalls, 2)
+        XCTAssertTrue(tracker.didResetExpiredAnchor)
+    }
+    @MainActor func testPersistedInitialAnchorStartsDirectlyInDeltaMode() async throws {
+        let source = MaterializedTestEnumerator()
+        let tracker = MaterializedSetTracker(
+            factory: { source },
+            initialAnchor: NSFileProviderSyncAnchor(Data([1])),
+            initialSnapshot: MaterializedSetSnapshot(fileIdentifiers: ["old"], directoryIdentifiers: ["folder"])
+        )
+        let delta = try await tracker.read()
+        XCTAssertEqual(delta.fileIdentifiers, ["folder", "new"])
+        XCTAssertTrue(delta.directoryIdentifiers.isEmpty)
+        XCTAssertEqual(source.fullCalls, 0)
+        XCTAssertEqual(source.changeCalls, 1)
+        XCTAssertEqual(tracker.currentAnchorData, Data([2]))
+        XCTAssertFalse(tracker.didResetExpiredAnchor)
+    }
+    func testAvailabilityWakeSignalWakesBeforeIdleTimeout() async throws {
+        let wake = AvailabilityWakeSignal()
+        let start = ContinuousClock.now
+        let sleeper = Task {
+            try await wake.sleep(for: .seconds(30))
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        wake.signal()
+        try await sleeper.value
+        XCTAssertLessThan(start.duration(to: .now), .seconds(1))
     }
 }
 

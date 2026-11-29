@@ -99,9 +99,14 @@ targets:
         CFBundleDisplayName: "$(BINDRIVE_PROVIDER_DISPLAY_NAME)"
         NSLocalNetworkUsageDescription: "BinDrive 需要访问局域网内的 NAS，以便在公司或家庭网络下直连同步，不必经过公网。"
         UTExportedTypeDeclarations:
+          - UTTypeIdentifier: com.workbuddy.bindrive.icon-decoration.badge.pinned
+            UTTypeConformsTo: [com.apple.icon-decoration.badge]
+            UTTypeDescription: 始终保留在此设备上
+            UTTypeGlyphName: BinDrivePinnedBadge
+            UTTypeIconFile: BinDrivePinnedBadge.icns
           - UTTypeIdentifier: com.workbuddy.bindrive.icon-decoration.badge.local
             UTTypeConformsTo: [com.apple.icon-decoration.badge]
-            UTTypeDescription: 已下载到本机
+            UTTypeDescription: 临时已下载
             UTTypeGlyphName: BinDriveLocalBadge
             UTTypeIconFile: BinDriveLocalBadge.icns
           - UTTypeIdentifier: com.workbuddy.bindrive.icon-decoration.badge.syncing
@@ -129,8 +134,11 @@ targets:
           NSExtensionFileProviderAllowsContextualMenuDownloadEntry: false
           NSExtensionFileProviderAllowsUserControlledEviction: false
           NSExtensionFileProviderActions:
+            - NSExtensionFileProviderActionIdentifier: com.workbuddy.bindrive.FileProviderActions.DownloadNow
+              NSExtensionFileProviderActionName: 立即下载
+              NSExtensionFileProviderActionActivationRule: 'fileproviderItems.@count > 0 AND SUBQUERY ( fileproviderItems, $item, $item.isTrashed == NO AND ( $item.userInfo.bindriveCanDownload == YES OR ( $item.userInfo.bindriveCanDownload == NIL AND $item.userInfo.bindriveCanPin == YES AND $item.userInfo.bindriveSyncing == NO AND ( $item.isFolder == YES OR $item.userInfo.bindriveLocallyComplete == NO ) ) ) ).@count == fileproviderItems.@count'
             - NSExtensionFileProviderActionIdentifier: com.workbuddy.bindrive.FileProviderActions.KeepDownloaded
-              NSExtensionFileProviderActionName: 下载到本地
+              NSExtensionFileProviderActionName: 始终保留在此设备上
               NSExtensionFileProviderActionActivationRule: 'fileproviderItems.@count > 0 AND SUBQUERY ( fileproviderItems, $item, $item.isTrashed == NO AND $item.userInfo.bindriveCanPin == YES ).@count == fileproviderItems.@count'
             - NSExtensionFileProviderActionIdentifier: com.workbuddy.bindrive.FileProviderActions.ReleaseSpace
               NSExtensionFileProviderActionName: 释放空间
@@ -141,11 +149,16 @@ targets:
               BadgeImageType: com.workbuddy.bindrive.icon-decoration.badge.syncing
               Label:
                 NSStringFormat: 正在同步
+            - Identifier: com.workbuddy.bindrive.fileprovider.v5.pinned
+              Category: Badge
+              BadgeImageType: com.workbuddy.bindrive.icon-decoration.badge.pinned
+              Label:
+                NSStringFormat: 始终保留在此设备上
             - Identifier: com.workbuddy.bindrive.fileprovider.v4.local
               Category: Badge
               BadgeImageType: com.workbuddy.bindrive.icon-decoration.badge.local
               Label:
-                NSStringFormat: 已下载到本机
+                NSStringFormat: 临时已下载
             - Identifier: com.workbuddy.bindrive.fileprovider.v5.warning
               Category: Badge
               BadgeImageType: com.workbuddy.bindrive.icon-decoration.badge.warning
@@ -237,9 +250,14 @@ targets:
             CFBundleURLSchemes: ["$(BINDRIVE_URL_SCHEME)"]
         LSApplicationCategoryType: public.app-category.utilities
         UTExportedTypeDeclarations:
+          - UTTypeIdentifier: com.workbuddy.bindrive.icon-decoration.badge.pinned
+            UTTypeConformsTo: [com.apple.icon-decoration.badge]
+            UTTypeDescription: 始终保留在此设备上
+            UTTypeGlyphName: BinDrivePinnedBadge
+            UTTypeIconFile: BinDrivePinnedBadge.icns
           - UTTypeIdentifier: com.workbuddy.bindrive.icon-decoration.badge.local
             UTTypeConformsTo: [com.apple.icon-decoration.badge]
-            UTTypeDescription: 已下载到本机
+            UTTypeDescription: 临时已下载
             UTTypeGlyphName: BinDriveLocalBadge
             UTTypeIconFile: BinDriveLocalBadge.icns
           - UTTypeIdentifier: com.workbuddy.bindrive.icon-decoration.badge.syncing

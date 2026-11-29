@@ -60,8 +60,9 @@ final class FileProviderItem: NSObject, NSFileProviderItem, NSFileProviderItemDe
         // the lazy folder policy migration.
         let capabilitiesVersion = policy == .cloudOnly
             ? "capabilities-v43-cloud-only-evict-on-update"
-            : contentType == .folder && policy == .keepDownloaded
-                ? "capabilities-v42-folder-lazy" : "capabilities-v41"
+            : policy == .keepDownloaded
+                ? (contentType == .folder ? "capabilities-v44-folder-pinned-badge" : "capabilities-v44-pinned-badge")
+                : "capabilities-v41"
         let modificationStamp = modifiedAt.map { String($0.timeIntervalSince1970) } ?? "unknown"
         let creationStamp = createdAt.map { String($0.timeIntervalSince1970) } ?? "unknown"
         let permissionSuffix = permissions.map {
@@ -316,6 +317,8 @@ final class FileProviderItem: NSObject, NSFileProviderItem, NSFileProviderItemDe
             [Self.warningDecoration]
         case .downloading, .uploading:
             [Self.syncingDecoration]
+        case .idle where policy == .keepDownloaded && (isLocallyComplete || contentType == .folder):
+            [Self.pinnedDecoration]
         case .idle where isLocallyComplete:
             [Self.localDecoration]
         case .idle:
@@ -353,12 +356,16 @@ final class FileProviderItem: NSObject, NSFileProviderItem, NSFileProviderItemDe
     var userInfo: [AnyHashable: Any]? {
         let eligibility = availabilityEligibility
         var result: [AnyHashable: Any] = [
+            "bindriveCanDownload": eligibility.canDownload,
             "bindriveCanPin": eligibility.canKeep,
             "bindriveCanRelease": eligibility.canRelease,
             "bindriveAvailability": policy.rawValue,
             "bindriveLocallyComplete": isLocallyComplete,
             "bindriveSyncing": activity.isBusy
         ]
+        if let reason = eligibility.downloadReason {
+            result["bindriveDownloadReason"] = reason
+        }
         if let reason = eligibility.keepReason {
             result["bindriveKeepReason"] = reason
         }
@@ -449,6 +456,9 @@ final class FileProviderItem: NSObject, NSFileProviderItem, NSFileProviderItemDe
 
     private static let syncingDecoration = NSFileProviderItemDecorationIdentifier(
         "com.workbuddy.bindrive.fileprovider.v5.syncing"
+    )
+    private static let pinnedDecoration = NSFileProviderItemDecorationIdentifier(
+        "com.workbuddy.bindrive.fileprovider.v5.pinned"
     )
     private static let localDecoration = NSFileProviderItemDecorationIdentifier(
         "com.workbuddy.bindrive.fileprovider.v4.local"

@@ -1791,26 +1791,54 @@ extension MetadataStore {
                     sqlite3_finalize(cancel)
                 }
 
-                sqlite3_reset(upsertOverride)
-                sqlite3_clear_bindings(upsertOverride)
-                bind(itemID, to: 1, in: upsertOverride)
-                bind(policy.rawValue, to: 2, in: upsertOverride)
-                sqlite3_bind_int(upsertOverride, 3, recursive ? 1 : 0)
-                sqlite3_bind_double(upsertOverride, 4, updatedAt.timeIntervalSince1970)
-                try stepDone(upsertOverride)
+                if policy != .availableEvictable {
+                    sqlite3_reset(upsertOverride)
+                    sqlite3_clear_bindings(upsertOverride)
+                    bind(itemID, to: 1, in: upsertOverride)
+                    bind(policy.rawValue, to: 2, in: upsertOverride)
+                    sqlite3_bind_int(upsertOverride, 3, recursive ? 1 : 0)
+                    sqlite3_bind_double(upsertOverride, 4, updatedAt.timeIntervalSince1970)
+                    try stepDone(upsertOverride)
 
-                sqlite3_reset(updateSubtree)
-                sqlite3_clear_bindings(updateSubtree)
-                bind(itemID, to: 1, in: updateSubtree)
-                bind(policy.rawValue, to: 2, in: updateSubtree)
-                try stepDone(updateSubtree)
-                // A file has no descendants: changing it must not rewrite
-                // unrelated pinned trees and hold the global WAL writer.
-                // Folder changes still preserve more-specific subtree rules.
-                if recursive {
-                    try applyUserAvailabilityOverrides()
+                    sqlite3_reset(updateSubtree)
+                    sqlite3_clear_bindings(updateSubtree)
+                    bind(itemID, to: 1, in: updateSubtree)
+                    bind(policy.rawValue, to: 2, in: updateSubtree)
+                    try stepDone(updateSubtree)
+                    // A file has no descendants: changing it must not rewrite
+                    // unrelated pinned trees and hold the global WAL writer.
+                    // Folder changes still preserve more-specific subtree rules.
+                    if recursive {
+                        try applyUserAvailabilityOverrides()
+                    } else {
+                        try applyUserAvailabilityOverrides(to: itemID)
+                    }
                 } else {
-                    try applyUserAvailabilityOverrides(to: itemID)
+                    // One-shot "立即下载": download current non-pinned items as
+                    // temporary evictable copies without setting a permanent
+                    // folder pin rule (and without downgrading pinned children).
+                    let markEvictable = try prepare(
+                        recursive
+                            ? """
+                              WITH RECURSIVE subtree(id) AS (
+                                  SELECT ?
+                                  UNION ALL
+                                  SELECT item.id
+                                    FROM remote_items item
+                                    JOIN subtree parent ON item.parent_id = parent.id
+                              )
+                              UPDATE remote_items SET availability_policy = 'available_evictable'
+                               WHERE id IN (SELECT id FROM subtree)
+                                 AND availability_policy = 'cloud_only'
+                              """
+                            : """
+                              UPDATE remote_items SET availability_policy = 'available_evictable'
+                               WHERE id = ? AND availability_policy = 'cloud_only'
+                              """
+                    )
+                    defer { sqlite3_finalize(markEvictable) }
+                    bind(itemID, to: 1, in: markEvictable)
+                    try stepDone(markEvictable)
                 }
 
                 if policy == .keepDownloaded {
@@ -1829,6 +1857,12 @@ extension MetadataStore {
                     sqlite3_clear_bindings(enqueueDirectorySubtree)
                     bind(itemID, to: 1, in: enqueueDirectorySubtree)
                     try stepDone(enqueueDirectorySubtree)
+                } else if policy == .availableEvictable {
+                    sqlite3_reset(upsertPendingKeep)
+                    sqlite3_clear_bindings(upsertPendingKeep)
+                    bind(itemID, to: 1, in: upsertPendingKeep)
+                    sqlite3_bind_double(upsertPendingKeep, 2, updatedAt.timeIntervalSince1970)
+                    try stepDone(upsertPendingKeep)
                 } else {
                     sqlite3_reset(removeHydrationSubtree)
                     sqlite3_clear_bindings(removeHydrationSubtree)
@@ -1891,15 +1925,18 @@ extension MetadataStore {
         }
     }
 
-    /// Single atomic state-transition path shared by Finder policy changes and
-    /// CLI/Quick Action release intents so both keep queues, activity history,
-    /// retired download warnings, and prior release issues strictly consistent.
-    private func enqueueReleaseActionInTransaction(
+    /// Single atomic state-transition path shared by Finder policy changes,
+    /// automatic post-upload / idle releases, and CLI/Quick Action release
+    /// intents so queues, activity history, retired download warnings, and
+    /// prior release issues stay strictly consistent.
+    func enqueueReleaseActionInTransaction(
         itemID: String,
         relativePath: String,
         recursive: Bool,
         exists: Bool,
-        token: Double
+        token: Double,
+        initialDelaySeconds: TimeInterval = 0,
+        recordActivity: Bool = true
     ) throws {
         let clearOldIssues = try prepare("DELETE FROM release_issues WHERE action_id = ? AND token != ?")
         defer { sqlite3_finalize(clearOldIssues) }
@@ -1983,21 +2020,42 @@ extension MetadataStore {
         sqlite3_bind_double(pending, 2, token)
         try stepDone(pending)
 
-        let activity = try prepare("""
-            INSERT INTO namespace_activity_history(
-                id, kind, relative_path, previous_path, status,
-                started_at, updated_at, completed_at, error_message, owner_pid
-            ) VALUES (?, 'release_space', ?, NULL, 'active', ?, ?, NULL, NULL, 0)
-            ON CONFLICT(id) DO UPDATE SET relative_path=excluded.relative_path,
-                status='active', started_at=excluded.started_at,
-                updated_at=excluded.updated_at, completed_at=NULL, error_message=NULL
-            """)
-        defer { sqlite3_finalize(activity) }
-        bind("release:" + itemID, to: 1, in: activity)
-        bind(relativePath, to: 2, in: activity)
-        sqlite3_bind_double(activity, 3, token)
-        sqlite3_bind_double(activity, 4, token)
-        try stepDone(activity)
+        if initialDelaySeconds > 0 {
+            let deferStmt = try prepare("""
+                INSERT OR REPLACE INTO availability_action_retry(
+                    kind, remote_id, token, last_attempt, next_attempt, attempts
+                ) VALUES ('release', ?, ?, ?, ?, 0)
+                """)
+            defer { sqlite3_finalize(deferStmt) }
+            bind(itemID, to: 1, in: deferStmt)
+            sqlite3_bind_double(deferStmt, 2, token)
+            sqlite3_bind_double(deferStmt, 3, token)
+            sqlite3_bind_double(deferStmt, 4, token + initialDelaySeconds)
+            try stepDone(deferStmt)
+        } else {
+            let clearRetry = try prepare("DELETE FROM availability_action_retry WHERE kind='release' AND remote_id=?")
+            defer { sqlite3_finalize(clearRetry) }
+            bind(itemID, to: 1, in: clearRetry)
+            try stepDone(clearRetry)
+        }
+
+        if recordActivity {
+            let activity = try prepare("""
+                INSERT INTO namespace_activity_history(
+                    id, kind, relative_path, previous_path, status,
+                    started_at, updated_at, completed_at, error_message, owner_pid
+                ) VALUES (?, 'release_space', ?, NULL, 'active', ?, ?, NULL, NULL, 0)
+                ON CONFLICT(id) DO UPDATE SET relative_path=excluded.relative_path,
+                    status='active', started_at=excluded.started_at,
+                    updated_at=excluded.updated_at, completed_at=NULL, error_message=NULL
+                """)
+            defer { sqlite3_finalize(activity) }
+            bind("release:" + itemID, to: 1, in: activity)
+            bind(relativePath, to: 2, in: activity)
+            sqlite3_bind_double(activity, 3, token)
+            sqlite3_bind_double(activity, 4, token)
+            try stepDone(activity)
+        }
     }
 
     /// Queues a release intent for an item whose upload may still be in flight.
@@ -2331,12 +2389,45 @@ extension MetadataStore {
     /// this table records what is physically present. Keeping those facts
     /// separate prevents Finder from showing a local badge beside a cloud
     /// badge while an eager download is still pending.
+    /// Persisted materialized-set sync anchor + baseline snapshot so cold
+    /// launches immediately resume in incremental delta mode (OneDrive parity)
+    /// instead of running a full domain enumeration through fileproviderd.
+    public func persistedMaterializedSetState() throws -> (anchorData: Data?, fileIDs: [String], directoryIDs: [String]) {
+        try execute("BEGIN DEFERRED")
+        defer { try? execute("ROLLBACK") }
+        let anchorData = try metadataValue("materialized_set_anchor").flatMap { Data(base64Encoded: $0) }
+        let query = try prepare("SELECT remote_id, is_folder FROM local_materialized_items ORDER BY remote_id")
+        defer { sqlite3_finalize(query) }
+        var files: [String] = []
+        var directories: [String] = []
+        while true {
+            let step = sqlite3_step(query)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW, let id = textColumn(query, index: 0) else { throw sqliteError() }
+            if sqlite3_column_int(query, 1) != 0 {
+                directories.append(id)
+            } else {
+                files.append(id)
+            }
+        }
+        return (anchorData, files, directories)
+    }
+
+    public func clearPersistedMaterializedAnchor() throws {
+        try execute("BEGIN IMMEDIATE")
+        do {
+            try execute("DELETE FROM metadata WHERE key = 'materialized_set_anchor'")
+            try execute("COMMIT")
+        } catch { try? execute("ROLLBACK"); throw error }
+    }
+
     public func replaceLocalMaterializedSet(
         fileIDs: [String],
         directoryIDs: [String],
         observedAt: Date = Date(),
         observationRevision: Int64? = nil,
-        recentGraceInterval: TimeInterval = 0
+        recentGraceInterval: TimeInterval = 0,
+        anchorData: Data? = nil
     ) throws -> [String] {
         let files = Set(fileIDs)
         let directories = Set(directoryIDs)
@@ -2423,6 +2514,9 @@ extension MetadataStore {
             }
 
             if changedIdentifiers.isEmpty {
+                if let anchorData {
+                    try setMetadata("materialized_set_anchor", value: anchorData.base64EncodedString())
+                }
                 try execute("COMMIT")
                 return []
             }
@@ -2440,6 +2534,9 @@ extension MetadataStore {
                 WHERE local_materialized_items.is_folder != excluded.is_folder
                 """
             )
+            if let anchorData {
+                try setMetadata("materialized_set_anchor", value: anchorData.base64EncodedString())
+            }
             // The local fact and its change-stream entry are one commit.
             // Otherwise a crash between them permanently loses the badge update.
             try appendRemoteChanges(changedIdentifiers.compactMap { try item(id: $0) })
@@ -2449,6 +2546,98 @@ extension MetadataStore {
             try? execute("ROLLBACK")
             throw error
         }
+    }
+
+    /// Temporary local files (from double-click or right-click "立即下载") whose
+    /// policy is NOT `keep_downloaded` and whose last observed timestamp is older
+    /// than `cutoff`. Caller must still check live APFS `atime/mtime` before evicting.
+    public func idleTemporaryLocalCandidates(
+        olderThan cutoff: Date,
+        limit: Int = 16
+    ) throws -> [(id: String, relativePath: String, observedAt: Date)] {
+        guard limit > 0 else { return [] }
+        let query = try prepare("""
+            SELECT local.remote_id, item.relative_path, local.observed_at
+              FROM local_materialized_items local
+              JOIN remote_items item ON item.id = local.remote_id
+             WHERE local.is_folder = 0
+               AND item.is_folder = 0
+               AND item.is_root = 0
+               AND item.availability_policy != 'keep_downloaded'
+               AND local.observed_at <= ?
+               AND NOT EXISTS (SELECT 1 FROM pending_release_space_actions p WHERE p.remote_id = local.remote_id)
+               AND NOT EXISTS (SELECT 1 FROM pending_keep_downloaded_actions k WHERE k.remote_id = local.remote_id)
+             ORDER BY local.observed_at ASC
+             LIMIT ?
+            """)
+        defer { sqlite3_finalize(query) }
+        sqlite3_bind_double(query, 1, cutoff.timeIntervalSince1970)
+        sqlite3_bind_int(query, 2, Int32(limit))
+        var result: [(id: String, relativePath: String, observedAt: Date)] = []
+        while true {
+            let step = sqlite3_step(query)
+            if step == SQLITE_DONE { return result }
+            guard step == SQLITE_ROW,
+                  let id = textColumn(query, index: 0),
+                  let path = textColumn(query, index: 1) else { throw sqliteError() }
+            let observed = Date(timeIntervalSince1970: sqlite3_column_double(query, 2))
+            result.append((id, path, observed))
+        }
+    }
+
+    public func touchLocalMaterializedObservedAt(itemID: String, observedAt: Date) throws {
+        try execute("BEGIN IMMEDIATE")
+        do {
+            let stmt = try prepare("UPDATE local_materialized_items SET observed_at = max(observed_at, ?) WHERE remote_id = ?")
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_double(stmt, 1, observedAt.timeIntervalSince1970)
+            bind(itemID, to: 2, in: stmt)
+            try stepDone(stmt)
+            try execute("COMMIT")
+        } catch { try? execute("ROLLBACK"); throw error }
+    }
+
+    /// Atomically transitions a single non-pinned file to `.cloudOnly` and
+    /// enqueues a silent release action if it is still not `keep_downloaded`.
+    @discardableResult
+    public func enqueueIdleAutoRelease(
+        itemID: String,
+        relativePath: String,
+        initialDelaySeconds: TimeInterval = 0,
+        now: Date = Date()
+    ) throws -> Bool {
+        try execute("BEGIN IMMEDIATE")
+        do {
+            let check = try prepare("SELECT availability_policy, is_folder FROM remote_items WHERE id = ? AND is_root = 0")
+            defer { sqlite3_finalize(check) }
+            bind(itemID, to: 1, in: check)
+            guard sqlite3_step(check) == SQLITE_ROW,
+                  sqlite3_column_int(check, 1) == 0,
+                  let rawPolicy = textColumn(check, index: 0),
+                  rawPolicy != AvailabilityPolicy.keepDownloaded.rawValue else {
+                try execute("ROLLBACK")
+                return false
+            }
+            for table in try activeRemoteItemTables() {
+                let update = try prepare("UPDATE \(table) SET availability_policy = 'cloud_only' WHERE id = ? AND availability_policy != 'keep_downloaded'")
+                defer { sqlite3_finalize(update) }
+                bind(itemID, to: 1, in: update)
+                try stepDone(update)
+            }
+            try enqueueReleaseActionInTransaction(
+                itemID: itemID,
+                relativePath: relativePath,
+                recursive: false,
+                exists: true,
+                token: now.timeIntervalSince1970,
+                initialDelaySeconds: initialDelaySeconds,
+                recordActivity: false
+            )
+            let revision = (try metadataValue("change_revision").flatMap(Int.init) ?? 0) + 1
+            try setMetadata("change_revision", value: String(revision))
+            try execute("COMMIT")
+            return true
+        } catch { try? execute("ROLLBACK"); throw error }
     }
 
     /// Rows recorded as physically present on this Mac, with the path needed
@@ -2600,6 +2789,24 @@ extension MetadataStore {
         return identifiers
     }
 
+    public func allKeepDownloadedItemIDs() throws -> [String] {
+        let statement = try prepare(
+            """
+            SELECT id
+              FROM remote_items
+             WHERE is_root = 0
+               AND availability_policy = 'keep_downloaded'
+             ORDER BY is_folder DESC, id
+            """
+        )
+        defer { sqlite3_finalize(statement) }
+        var identifiers: [String] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            if let identifier = textColumn(statement, index: 0) { identifiers.append(identifier) }
+        }
+        return identifiers
+    }
+
     public func changedMaterializedDirectoryIDs(after revision: Int, limit: Int) throws -> [String] {
         guard limit > 0 else { return [] }
         let statement = try prepare(
@@ -2696,7 +2903,8 @@ extension MetadataStore {
         do {
             let actionMatches = try availabilityActionToken(itemID: expected.id, kind: "keep") == keepActionToken
             guard actionMatches, let current = try item(id: expected.id), !current.isFolder,
-                  current.availabilityPolicy == .keepDownloaded,
+                  current.availabilityPolicy == expected.availabilityPolicy,
+                  (current.availabilityPolicy == .keepDownloaded || current.availabilityPolicy == .availableEvictable),
                   current.relativePath == expected.relativePath, current.size == expected.size,
                   current.eTag == expected.eTag, current.cTag == expected.cTag else {
                 try execute("ROLLBACK"); return false

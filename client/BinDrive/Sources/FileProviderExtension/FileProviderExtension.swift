@@ -22,6 +22,78 @@ final class FileProviderWriteCompletion: @unchecked Sendable {
     }
 }
 
+/// Atomic once-guard for `fetchContents` completion callbacks (OneDrive
+/// `completeFetchOnceWithURL:error:source:` parity) so cancellation, timeout,
+/// and success can never invoke the system completion handler twice.
+final class FileProviderFetchCompletion: @unchecked Sendable {
+    private let lock = NSLock()
+    private var replied = false
+    private let callback: (URL?, NSFileProviderItem?, Error?) -> Void
+    init(_ callback: @escaping (URL?, NSFileProviderItem?, Error?) -> Void) { self.callback = callback }
+    var hasReplied: Bool { lock.withLock { replied } }
+    @discardableResult
+    func value(_ url: URL?, _ item: NSFileProviderItem?, _ error: Error?) -> Bool {
+        let first = lock.withLock { () -> Bool in if replied { return false }; replied = true; return true }
+        if first { callback(url, item, error) }
+        return first
+    }
+}
+
+/// Coalesces overlapping `fetchContents` requests for the exact same
+/// `(itemID, version)` (e.g. QuickLook + Spotlight + app open) so NAS is only
+/// downloaded once; each follower receives its own independent APFS copy.
+actor FileProviderFetchFlightCoordinator {
+    static let shared = FileProviderFetchFlightCoordinator()
+
+    struct Key: Hashable, Sendable {
+        let itemID: String
+        let versionKey: String
+    }
+
+    struct Waiter {
+        let destinationURL: URL
+        let continuation: CheckedContinuation<URL, Error>
+    }
+
+    enum Role {
+        case leader
+        case follower(URL)
+    }
+
+    private var inFlight: [Key: [Waiter]] = [:]
+
+    func join(key: Key, destinationURL: URL) async throws -> Role {
+        if inFlight[key] == nil {
+            inFlight[key] = []
+            return .leader
+        }
+        let cloned = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
+            inFlight[key, default: []].append(Waiter(destinationURL: destinationURL, continuation: continuation))
+        }
+        return .follower(cloned)
+    }
+
+    func finishSuccess(key: Key, sourceURL: URL) {
+        guard let waiters = inFlight.removeValue(forKey: key) else { return }
+        for waiter in waiters {
+            do {
+                try? FileManager.default.removeItem(at: waiter.destinationURL)
+                try FileManager.default.copyItem(at: sourceURL, to: waiter.destinationURL)
+                waiter.continuation.resume(returning: waiter.destinationURL)
+            } catch {
+                waiter.continuation.resume(throwing: error)
+            }
+        }
+    }
+
+    func finishFailure(key: Key, error: Error) {
+        guard let waiters = inFlight.removeValue(forKey: key) else { return }
+        for waiter in waiters {
+            waiter.continuation.resume(throwing: error)
+        }
+    }
+}
+
 /// A system lookup can outlive the create callback that requested it. Keep a
 /// bounded set of real outstanding calls and retain their evidence for a
 /// retry; a timeout must not pretend that an underlying call was cancelled.
@@ -176,7 +248,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     func importDidFinish(completionHandler: @escaping () -> Void) {
         let completion = UncheckedSendableBox(completionHandler)
         Task {
-            defer { completion.value() }
+            defer {
+                BinDriveDarwinSignal.post(.materializedChanged)
+                completion.value()
+            }
             guard let store else { return }
             do {
                 try await NASKernelSession.noteReimportFinished(catalog: store, scopeID: nasService?.newFileScopeID, backingStoreIdentity: domain.backingStoreIdentity)
@@ -184,6 +259,16 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 Self.reconciliationLog.error("reimport completion remains unrecorded: \(String(describing: error), privacy: .public)")
             }
         }
+    }
+
+    func materializedItemsDidChange(completionHandler: @escaping () -> Void) {
+        BinDriveDarwinSignal.post(.materializedChanged)
+        completionHandler()
+    }
+
+    func pendingItemsDidChange(completionHandler: @escaping () -> Void) {
+        BinDriveDarwinSignal.post(.pendingChanged)
+        completionHandler()
     }
 
     private func missingIndexedItemError(store: MetadataStore, identifier: String) async throws -> Error {
@@ -388,7 +473,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         let progress = Progress(totalUnitCount: 1)
         FileOperationProgress.configureDownload(progress, totalBytes: 1)
         let progressBox = UncheckedSendableBox(progress)
-        let completion = UncheckedSendableBox(completionHandler)
+        let completion = FileProviderFetchCompletion(completionHandler)
         guard let store else {
             completion.value(nil, nil, providerError(.notAuthenticated))
             return progress
@@ -397,6 +482,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         let existingContentVersion = existingVersion?.contentVersion
         let task = Task {
             var destination: URL?
+            var flightKey: FileProviderFetchFlightCoordinator.Key?
+            var isFlightLeader = false
             var kernelDownload: NASKernelDownloadReady?
             var kernelDownloadSession: NASKernelSession?
             var admissionAcquired = false
@@ -495,6 +582,22 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     .appendingPathComponent("bindrive-\(UUID().uuidString)")
                 destination = temporary
                 try Task.checkCancellation()
+                let versionKey = record.cTag ?? record.eTag ?? "remote-\(record.size)"
+                let key = FileProviderFetchFlightCoordinator.Key(itemID: record.id, versionKey: versionKey)
+                let role = try await FileProviderFetchFlightCoordinator.shared.join(key: key, destinationURL: temporary)
+                if case .follower(let sharedURL) = role {
+                    await DownloadAdmissionController.shared.finish(error: nil)
+                    admissionAcquired = false
+                    FileOperationProgress.completeDownload(progress, totalBytes: record.size)
+                    completion.value(
+                        sharedURL,
+                        try await makeFileProviderItem(record, rootID: rootID, nativeResponseReady: false),
+                        nil
+                    )
+                    return
+                }
+                flightKey = key
+                isFlightLeader = true
                 var stageStart = Date()
                 var stages: [String] = []
                 func markStage(_ name: String) {
@@ -643,6 +746,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 markStage("commit")
                 NSLog("BinDrive download timing bytes=%lld reused=%d %@", record.size, reused ? 1 : 0, stages.joined(separator: " "))
                 FileOperationProgress.completeDownload(progress, totalBytes: record.size)
+                if isFlightLeader, let flightKey {
+                    await FileProviderFetchFlightCoordinator.shared.finishSuccess(key: flightKey, sourceURL: temporary)
+                    isFlightLeader = false
+                }
                 completion.value(
                     temporary,
                     // The temporary bytes were validated against this snapshot.
@@ -652,6 +759,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 )
                 if let kernelDownload, let kernelDownloadSession { try? await kernelDownloadSession.delivered(kernelDownload) }
             } catch {
+                if isFlightLeader, let flightKey {
+                    await FileProviderFetchFlightCoordinator.shared.finishFailure(key: flightKey, error: error)
+                    isFlightLeader = false
+                }
                 if error is NASBackgroundDownloadDeferred || error is DownloadAdmissionDeferred {
                     if error is DownloadAdmissionDeferred { try? await Task.sleep(for: .milliseconds(250)) }
                     // Yield the system fetch job. A healthy but occupied body
@@ -2310,6 +2421,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
         let requestedPolicy: AvailabilityPolicy
         switch identifier.rawValue {
+        case "com.workbuddy.bindrive.FileProviderActions.DownloadNow":
+            requestedPolicy = .availableEvictable
         case "com.workbuddy.bindrive.FileProviderActions.KeepDownloaded":
             requestedPolicy = .keepDownloaded
         case "com.workbuddy.bindrive.FileProviderActions.ReleaseSpace":
@@ -2334,30 +2447,31 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     // as an upload starting or the item becoming cloud-only.
                     let current = try await makeFileProviderItem(record, rootID: rootID)
                     let eligibility = current.availabilityEligibility
-                    let allowed = requestedPolicy == .keepDownloaded
-                        ? eligibility.canKeep
-                        : eligibility.canRelease
-                    // Finder can keep a pre-upgrade userInfo snapshot for an
-                    // item that is already in the requested state. Treat that
-                    // as an idempotent success instead of failing an action
-                    // the user can still see; root/trash and an in-flight
-                    // upload remain rejected.
+                    let allowed: Bool
+                    let rejectionReason: String?
                     let alreadySatisfied: Bool
-                    if requestedPolicy == .keepDownloaded {
+                    switch requestedPolicy {
+                    case .availableEvictable:
+                        allowed = eligibility.canDownload
+                        rejectionReason = eligibility.downloadReason
+                        alreadySatisfied = !current.isInTrash && !current.isUploading
+                            && (record.availabilityPolicy == .keepDownloaded || (!record.isFolder && current.isDownloaded))
+                    case .keepDownloaded:
+                        allowed = eligibility.canKeep
+                        rejectionReason = eligibility.keepReason
                         alreadySatisfied = record.availabilityPolicy == .keepDownloaded && !current.isInTrash
-                    } else {
+                    case .cloudOnly:
+                        allowed = eligibility.canRelease
+                        rejectionReason = eligibility.releaseReason
                         alreadySatisfied = record.availabilityPolicy == .cloudOnly
                             && !current.isInTrash
                             && eligibility.releaseReason == "已在云端且没有本地内容"
                     }
                     guard allowed || alreadySatisfied else {
-                        let reason = requestedPolicy == .keepDownloaded
-                            ? eligibility.keepReason
-                            : eligibility.releaseReason
                         throw NSError(
                             domain: NSFileProviderErrorDomain,
                             code: NSFileProviderError.Code.cannotSynchronize.rawValue,
-                            userInfo: [NSLocalizedDescriptionKey: reason ?? "当前项目不支持此操作"]
+                            userInfo: [NSLocalizedDescriptionKey: rejectionReason ?? "当前项目不支持此操作"]
                         )
                     }
                     records.append(record)
@@ -2367,6 +2481,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     itemIDs: itemIdentifiers.map(\.rawValue),
                     policy: requestedPolicy
                 )
+                BinDriveDarwinSignal.post(.availabilityChanged)
 
                 guard let manager = NSFileProviderManager(for: domain) else {
                     throw providerError(.providerNotFound)

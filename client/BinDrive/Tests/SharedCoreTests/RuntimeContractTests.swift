@@ -162,11 +162,18 @@ final class RuntimeContractTests: XCTestCase {
         let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
         let ext = try XCTUnwrap(plist["NSExtension"] as? [String: Any])
         let actions = try XCTUnwrap(ext["NSExtensionFileProviderActions"] as? [[String: Any]])
-        XCTAssertEqual(actions.count, 2)
+        XCTAssertEqual(actions.count, 3)
         for action in actions {
             let rule = try XCTUnwrap(action["NSExtensionFileProviderActionActivationRule"] as? String)
             let predicate = NSPredicate(format: rule)
-            let key = rule.contains("bindriveCanPin") ? "bindriveCanPin" : "bindriveCanRelease"
+            let key: String
+            if rule.contains("bindriveCanDownload") {
+                key = "bindriveCanDownload"
+            } else if rule.contains("bindriveCanPin") {
+                key = "bindriveCanPin"
+            } else {
+                key = "bindriveCanRelease"
+            }
             let allowed: [String: Any] = ["isTrashed": false, "userInfo": [key: true]]
             let denied: [String: Any] = ["isTrashed": false, "userInfo": [key: false]]
             let missing: [String: Any] = ["isTrashed": false, "userInfo": [:]]
@@ -177,6 +184,32 @@ final class RuntimeContractTests: XCTestCase {
             XCTAssertFalse(predicate.evaluate(with: ["fileproviderItems": [denied]]))
             XCTAssertFalse(predicate.evaluate(with: ["fileproviderItems": [missing]]))
             XCTAssertFalse(predicate.evaluate(with: ["fileproviderItems": [trashed]]))
+            if key == "bindriveCanDownload" {
+                let legacyCloudFile: [String: Any] = [
+                    "isTrashed": false,
+                    "isFolder": false,
+                    "userInfo": ["bindriveCanPin": true, "bindriveSyncing": false, "bindriveLocallyComplete": false]
+                ]
+                let legacyLocalFile: [String: Any] = [
+                    "isTrashed": false,
+                    "isFolder": false,
+                    "userInfo": ["bindriveCanPin": true, "bindriveSyncing": false, "bindriveLocallyComplete": true]
+                ]
+                let legacyCloudFolder: [String: Any] = [
+                    "isTrashed": false,
+                    "isFolder": true,
+                    "userInfo": ["bindriveCanPin": true, "bindriveSyncing": false, "bindriveLocallyComplete": true]
+                ]
+                let legacyPinnedFolder: [String: Any] = [
+                    "isTrashed": false,
+                    "isFolder": true,
+                    "userInfo": ["bindriveCanPin": false, "bindriveSyncing": false, "bindriveLocallyComplete": true]
+                ]
+                XCTAssertTrue(predicate.evaluate(with: ["fileproviderItems": [legacyCloudFile]]))
+                XCTAssertFalse(predicate.evaluate(with: ["fileproviderItems": [legacyLocalFile]]))
+                XCTAssertTrue(predicate.evaluate(with: ["fileproviderItems": [legacyCloudFolder]]))
+                XCTAssertFalse(predicate.evaluate(with: ["fileproviderItems": [legacyPinnedFolder]]))
+            }
         }
         XCTAssertFalse(NSPredicate(format: try XCTUnwrap(
             (actions.first?["NSExtensionFileProviderActionActivationRule"] as? String)

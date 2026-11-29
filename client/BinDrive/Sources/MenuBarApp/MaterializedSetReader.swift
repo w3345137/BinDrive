@@ -152,8 +152,21 @@ final class MaterializedSetReader: NSObject, NSFileProviderEnumerationObserver, 
     private let factory: () -> NSFileProviderEnumerator
     private var anchor: NSFileProviderSyncAnchor?
     private var snapshot: MaterializedSetSnapshot?
-    init(factory: @escaping () -> NSFileProviderEnumerator) { self.factory = factory }
+    var currentAnchorData: Data? { anchor?.rawValue }
+    private(set) var didResetExpiredAnchor = false
+
+    init(
+        factory: @escaping () -> NSFileProviderEnumerator,
+        initialAnchor: NSFileProviderSyncAnchor? = nil,
+        initialSnapshot: MaterializedSetSnapshot? = nil
+    ) {
+        self.factory = factory
+        self.anchor = initialAnchor
+        self.snapshot = initialSnapshot
+    }
+
     func read() async throws -> MaterializedSetSnapshot {
+        didResetExpiredAnchor = false
         let incremental = anchor != nil && snapshot != nil
         let started = ProcessInfo.processInfo.systemUptime
         NSLog("BinDrive materialized query start mode=%@", incremental ? "delta" : "full")
@@ -172,6 +185,7 @@ final class MaterializedSetReader: NSObject, NSFileProviderEnumerationObserver, 
             // exactly when its catalog queue is already unable to respond.
             guard incremental, invalidAnchor || unsupported else { throw error }
             anchor = nil
+            didResetExpiredAnchor = true
             usedFull = true
             reader = MaterializedSetReader(enumerator: factory())
             next = try await reader.read()

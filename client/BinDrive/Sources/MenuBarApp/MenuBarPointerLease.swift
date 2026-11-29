@@ -4,12 +4,15 @@ import Foundation
 /// Physical deltas survive a short synthetic move. Never restore the stale
 /// pre-operation coordinate after the user has moved their mouse.
 struct MenuBarPointerMotion {
+    static let defaultMaxPassiveDrift: Double = 60
     private(set) var location: CGPoint
+    private(set) var cumulativeDistance: Double = 0
     private(set) var ended = false
     private let screens: [CGRect]
     init(location: CGPoint, screens: [CGRect] = []) { self.location = location; self.screens = screens }
     mutating func move(dx: Double, dy: Double) {
         guard !ended, dx.isFinite, dy.isFinite else { return }
+        cumulativeDistance += hypot(dx, dy)
         location.x += dx; location.y += dy
         if !screens.isEmpty, !screens.contains(where: { $0.contains(location) }) {
             let point = location
@@ -23,6 +26,16 @@ struct MenuBarPointerMotion {
         if [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged].contains(type) {
             move(dx: dx, dy: dy)
         }
+    }
+    /// Bartender-style micro-jitter tolerance: passive `mouseMoved` deltas are
+    /// absorbed while the cursor is hidden for ~15–40ms and applied on restore,
+    /// whereas clicks, drags, keys, scroll, or large cursor sweeps yield immediately.
+    static func shouldAbsorbEvent(
+        type: CGEventType,
+        cumulativeDistance: Double,
+        maxPassiveDrift: Double = defaultMaxPassiveDrift
+    ) -> Bool {
+        type == .mouseMoved && cumulativeDistance.isFinite && cumulativeDistance <= maxPassiveDrift
     }
     mutating func end() -> CGPoint? {
         guard !ended else { return nil }
@@ -128,6 +141,11 @@ final class MenuBarPointerLease: MenuBarPointerGuard {
         }
         motion.consume(type: type, dx: event.getDoubleValueField(.mouseEventDeltaX),
                        dy: event.getDoubleValueField(.mouseEventDeltaY))
+        if MenuBarPointerMotion.shouldAbsorbEvent(type: type, cumulativeDistance: motion.cumulativeDistance) {
+            // Swallow passive micro-movement while cursor is hidden; finish()
+            // warps the cursor to the full accumulated physical position.
+            return nil
+        }
         // Do not pass the real click before the synthetic drag's release has
         // been queued. Repost one copy after cleanup on the same session lane.
         let replay = event.copy()

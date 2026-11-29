@@ -964,17 +964,21 @@ extension MetadataStore {
                                     creationRequestID: String? = nil,
                                     pendingUploadID: String? = nil,
                                     nativeConfirmation: NativeContentConfirmation? = nil,
-                                    requireFreshNativeIdentity: Bool = false) throws {
+                                    requireFreshNativeIdentity: Bool = false,
+                                    autoReleaseUploadedInCloudOnlyFolders: Bool = LocalAvailabilityPreferences.autoReleaseUploadedInCloudOnlyFolders) throws {
         try requireLegacyCatalogWriter()
         try applyRemoteCreationOwned(item, completingTransferID: completingTransferID, creationRequestID: creationRequestID,
-            pendingUploadID: pendingUploadID, nativeConfirmation: nativeConfirmation, requireFreshNativeIdentity: requireFreshNativeIdentity)
+            pendingUploadID: pendingUploadID, nativeConfirmation: nativeConfirmation,
+            requireFreshNativeIdentity: requireFreshNativeIdentity,
+            autoReleaseUploadedInCloudOnlyFolders: autoReleaseUploadedInCloudOnlyFolders)
     }
 
     func applyRemoteCreationOwned(_ item: RemoteDriveItem, completingTransferID: String? = nil,
                                     creationRequestID: String? = nil, pendingUploadID: String? = nil,
                                     nativeConfirmation: NativeContentConfirmation? = nil,
                                     requireFreshNativeIdentity: Bool = false,
-                                    kernelProjection: KernelCatalogProjection? = nil) throws {
+                                    kernelProjection: KernelCatalogProjection? = nil,
+                                    autoReleaseUploadedInCloudOnlyFolders: Bool = LocalAvailabilityPreferences.autoReleaseUploadedInCloudOnlyFolders) throws {
         guard !item.isRoot, !item.isDeleted, item.parentID != nil else {
             throw MetadataStoreError.sqlite("远端创建结果无效")
         }
@@ -1013,7 +1017,9 @@ extension MetadataStore {
             let permissionsChanged = try item.permissions.map {
                 try itemPermissions(itemIDs: [item.id])[item.id] != $0
             } ?? false
-            let item = item.applying(policy: try item.parentID.flatMap { try self.item(id: $0)?.availabilityPolicy } ?? item.availabilityPolicy)
+            let parentPolicy = try item.parentID.flatMap { try self.item(id: $0)?.availabilityPolicy }
+            let inheritedPolicy: AvailabilityPolicy = parentPolicy == .keepDownloaded ? .keepDownloaded : item.availabilityPolicy
+            let item = item.applying(policy: inheritedPolicy)
             for table in try activeRemoteItemTables() {
                 let statement = try prepare(
                     """
@@ -1107,7 +1113,26 @@ extension MetadataStore {
                 try setMetadata("kernel-projection:" + item.id, value: String(decoding: try JSONEncoder().encode(kernelProjection), as: UTF8.self))
                 try setMetadata("kernel-remote-object:" + kernelProjection.remoteID, value: item.id)
             }
+            var queuedAutoRelease = false
+            let isLocalUpload = nativeConfirmation != nil || completingTransferID != nil || kernelProjection != nil
+            if previous == nil, !effectiveItem.isFolder, isLocalUpload,
+               effectiveItem.availabilityPolicy != .keepDownloaded,
+               autoReleaseUploadedInCloudOnlyFolders {
+                try enqueueReleaseActionInTransaction(
+                    itemID: effectiveItem.id,
+                    relativePath: effectiveItem.relativePath,
+                    recursive: false,
+                    exists: true,
+                    token: Date().timeIntervalSince1970,
+                    initialDelaySeconds: 30,
+                    recordActivity: false
+                )
+                queuedAutoRelease = true
+            }
             try execute("COMMIT")
+            if queuedAutoRelease {
+                BinDriveDarwinSignal.post(.availabilityChanged)
+            }
         } catch {
             try? execute("ROLLBACK")
             throw error
@@ -2518,7 +2543,9 @@ extension MetadataStore {
 
     public func applyKernelObject(_ state: KernelCatalogObject, expectedRevision: String?, deletedIDs: Set<String> = [],
                                   deletionBaselines: [(state: KernelCatalogObject, expected: RemoteDriveItem)] = [],
-                                  permit: SyncWriterPermit, rebuildHidden: RebuildCatalogContext? = nil) throws -> RemoteDriveItem {
+                                  permit: SyncWriterPermit, rebuildHidden: RebuildCatalogContext? = nil,
+                                  isLocalFileCreation: Bool = false,
+                                  autoReleaseUploadedInCloudOnlyFolders: Bool = LocalAvailabilityPreferences.autoReleaseUploadedInCloudOnlyFolders) throws -> RemoteDriveItem {
         guard permit.state.mode == .kernel, state.sequence > 0, !state.item.isRoot else { throw KernelCatalogError.invalidEvidence }
         try state.validate(); try execute("BEGIN IMMEDIATE")
         do {
@@ -2592,8 +2619,12 @@ extension MetadataStore {
                 bind(state.item.id, to: 1, in: hidden); bind(rebuildHidden.epoch, to: 2, in: hidden)
                 bind(state.item.relativePath, to: 3, in: hidden); try stepDone(hidden)
             }
-            let effective = state.item.applying(policy: previous?.availabilityPolicy ?? state.item.availabilityPolicy)
+            let parentPolicy = try state.item.parentID.flatMap { try self.item(id: $0)?.availabilityPolicy }
+            let inheritedPolicy: AvailabilityPolicy = previous?.availabilityPolicy
+                ?? (parentPolicy == .keepDownloaded ? .keepDownloaded : state.item.availabilityPolicy)
+            let effective = state.item.applying(policy: inheritedPolicy)
                 .replacingAuxiliaryMetadata(createdAt: previous?.createdAt ?? state.item.createdAt, permissions: previous?.permissions ?? state.item.permissions)
+            var queuedAutoRelease = false
             if effective.isDeleted {
                 guard let previous, previous.relativePath == effective.relativePath else { throw KernelCatalogError.conflictingProjection }
                 let subtree = try kernelSubtreeItems(previous)
@@ -2649,9 +2680,27 @@ extension MetadataStore {
                 var changes = [current]
                 if let previous, previous.parentID != current.parentID, let parentID = previous.parentID, let parent = try item(id: parentID) { changes.append(parent) }
                 try appendRemoteChanges(changes)
+                if isLocalFileCreation, previous == nil, !current.isFolder, !current.isDeleted,
+                   current.availabilityPolicy != .keepDownloaded,
+                   autoReleaseUploadedInCloudOnlyFolders {
+                    try enqueueReleaseActionInTransaction(
+                        itemID: current.id,
+                        relativePath: current.relativePath,
+                        recursive: false,
+                        exists: true,
+                        token: Date().timeIntervalSince1970,
+                        initialDelaySeconds: 30,
+                        recordActivity: false
+                    )
+                    queuedAutoRelease = true
+                }
             }
             try setMetadata("item_count", value: String(try itemCount(table: "remote_items")))
-            try execute("COMMIT"); return try item(id: effective.id) ?? effective
+            try execute("COMMIT")
+            if queuedAutoRelease {
+                BinDriveDarwinSignal.post(.availabilityChanged)
+            }
+            return try item(id: effective.id) ?? effective
         } catch { try? execute("ROLLBACK"); throw error }
     }
 
