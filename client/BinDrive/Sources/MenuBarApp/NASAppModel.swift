@@ -174,8 +174,13 @@ final class AppModel {
         return systemUploadPendingIdentifiers?.count
     }
 
+    /// Must stay comfortably above the 60s event-driven idle fallback interval
+    /// in `startSystemSyncTelemetry` so quiet background checks never flip the
+    /// menu bar icon into `.checking`.
+    static let systemPendingFreshnessInterval: TimeInterval = 180
+
     var dashboardSystemPendingCount: Int? {
-        systemPendingObservedAt.map { Date().timeIntervalSince($0) < 45 } == true ? systemPendingCount : nil
+        systemPendingObservedAt.map { Date().timeIntervalSince($0) < Self.systemPendingFreshnessInterval } == true ? systemPendingCount : nil
     }
 
     var dashboardSyncStatus: DashboardSyncStatus {

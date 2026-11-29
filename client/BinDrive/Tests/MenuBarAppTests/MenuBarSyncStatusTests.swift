@@ -56,6 +56,17 @@ final class MenuBarSyncStatusTests: XCTestCase {
         XCTAssertTrue(retry.label.contains("自动重试"))
     }
 
+    @MainActor
+    func testIdlePendingFallbackDoesNotFlipStatusIconToChecking() {
+        XCTAssertGreaterThanOrEqual(AppModel.systemPendingFreshnessInterval, 180)
+        let model = AppModel()
+        model.systemPendingCount = 0
+        model.systemPendingObservedAt = Date().addingTimeInterval(-55)
+        XCTAssertEqual(model.dashboardSystemPendingCount, 0)
+        model.systemPendingObservedAt = Date().addingTimeInterval(-(AppModel.systemPendingFreshnessInterval + 5))
+        XCTAssertNil(model.dashboardSystemPendingCount)
+    }
+
     private func record(_ status: TransferStatus, _ direction: TransferDirection = .download, age: Double = 0) -> TransferRecord {
         TransferRecord(id: UUID().uuidString, direction: direction, relativePath: "sample",
             totalBytes: 100, transferredBytes: status == .completed ? 100 : 10, status: status,

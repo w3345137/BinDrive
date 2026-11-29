@@ -212,7 +212,7 @@ extension AppModel {
                                 }.value
                                 if alreadyEvicted != true {
                                     guard let self else { throw CancellationError() }
-                                    if self.systemPendingObservedAt.map({ Date().timeIntervalSince($0) < 45 }) == true,
+                                    if self.systemPendingObservedAt.map({ Date().timeIntervalSince($0) < Self.systemPendingFreshnessInterval }) == true,
                                        self.systemUploadPendingIdentifiers?.contains(fileID) == true {
                                         try await store.waitForSystemReleaseConfirmation(ReleaseIssue(actionID: id, itemID: fileID,
                                             token: batch.token, relativePath: file.relativePath, reason: .uploadConfirmation)
