@@ -6,266 +6,6 @@ import BinDriveAuth
 import BinDriveCore
 import BinDriveSyncKernel
 
-/// Late failures/cancellation after a successful native response must not
-/// deliver a second completion for the same system request.
-final class FileProviderWriteCompletion: @unchecked Sendable {
-    private let lock = NSLock()
-    private var replied = false
-    private let callback: (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void
-    init(_ callback: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) { self.callback = callback }
-    var hasReplied: Bool { lock.withLock { replied } }
-    @discardableResult
-    func value(_ item: NSFileProviderItem?, _ fields: NSFileProviderItemFields, _ fetch: Bool, _ error: Error?) -> Bool {
-        let first = lock.withLock { () -> Bool in if replied { return false }; replied = true; return true }
-        if first { callback(item, fields, fetch, error) }
-        return first
-    }
-}
-
-/// Atomic once-guard for `fetchContents` completion callbacks (OneDrive
-/// `completeFetchOnceWithURL:error:source:` parity) so cancellation, timeout,
-/// and success can never invoke the system completion handler twice.
-final class FileProviderFetchCompletion: @unchecked Sendable {
-    private let lock = NSLock()
-    private var replied = false
-    private let callback: (URL?, NSFileProviderItem?, Error?) -> Void
-    init(_ callback: @escaping (URL?, NSFileProviderItem?, Error?) -> Void) { self.callback = callback }
-    var hasReplied: Bool { lock.withLock { replied } }
-    @discardableResult
-    func value(_ url: URL?, _ item: NSFileProviderItem?, _ error: Error?) -> Bool {
-        let first = lock.withLock { () -> Bool in if replied { return false }; replied = true; return true }
-        if first { callback(url, item, error) }
-        return first
-    }
-}
-
-/// Coalesces overlapping `fetchContents` requests for the exact same
-/// `(itemID, version)` (e.g. QuickLook + Spotlight + app open) so NAS is only
-/// downloaded once; each follower receives its own independent APFS copy.
-actor FileProviderFetchFlightCoordinator {
-    static let shared = FileProviderFetchFlightCoordinator()
-
-    struct Key: Hashable, Sendable {
-        let itemID: String
-        let versionKey: String
-
-        static func forRequest(_ record: RemoteDriveItem, rootID: String, requested: Data?, requestID: UUID) throws -> Self {
-            let available = FileProviderItem.remote(record, rootID: rootID).itemVersion.contentVersion
-            if let requested, requested != available {
-                throw NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.versionNoLongerAvailable.rawValue)
-            }
-            let tag = record.cTag ?? record.eTag
-            return Self(itemID: record.id, versionKey: tag.flatMap { $0.isEmpty ? nil : $0 } ?? requestID.uuidString)
-        }
-    }
-
-    struct Delivery: Sendable {
-        let url: URL
-        let outcome: Outcome
-    }
-
-    /// One body can serve several Finder requests. Settle it exactly once on
-    /// the first accepted delivery, or defer it if every request was cancelled.
-    actor Outcome {
-        private var remaining: Int
-        private let settle: @Sendable (Bool) async -> Void
-        init(requests: Int, settle: @escaping @Sendable (Bool) async -> Void) {
-            remaining = requests
-            self.settle = settle
-        }
-        func delivered(_ accepted: Bool) async {
-            guard remaining > 0 else { return }
-            remaining = accepted ? 0 : remaining - 1
-            if remaining == 0 { await settle(accepted) }
-        }
-    }
-
-    struct Waiter {
-        let destinationURL: URL
-        let continuation: CheckedContinuation<Delivery, Error>
-    }
-
-    enum Role {
-        case leader
-        case follower(Delivery)
-    }
-
-    private struct Flight {
-        let owner: UUID
-        var waiters: [UUID: Waiter] = [:]
-        var cancelWhenUnused: (@Sendable () -> Void)?
-    }
-    private var inFlight: [Key: Flight] = [:]
-
-    func join(key: Key, destinationURL: URL, requestID: UUID = UUID()) async throws -> Role {
-        try Task.checkCancellation()
-        guard inFlight[key] != nil else {
-            inFlight[key] = Flight(owner: requestID)
-            return .leader
-        }
-        let delivery: Delivery = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                inFlight[key]?.waiters[requestID] = Waiter(destinationURL: destinationURL, continuation: continuation)
-            }
-        } onCancel: {
-            Task { await self.removeWaiter(requestID, key: key) }
-        }
-        return .follower(delivery)
-    }
-
-    private func removeWaiter(_ id: UUID, key: Key) {
-        guard let waiter = inFlight[key]?.waiters.removeValue(forKey: id) else { return }
-        waiter.continuation.resume(throwing: CancellationError())
-        if let flight = inFlight[key], flight.waiters.isEmpty { flight.cancelWhenUnused?() }
-    }
-
-    func cancelRequest(_ id: UUID, cancelTask: @escaping @Sendable () -> Void) {
-        if let key = inFlight.first(where: { $0.value.owner == id && !$0.value.waiters.isEmpty })?.key {
-            inFlight[key]?.cancelWhenUnused = cancelTask
-        } else {
-            cancelTask()
-        }
-    }
-
-    func finishSuccess(key: Key, sourceURL: URL, settle: @escaping @Sendable (Bool) async -> Void) -> Outcome {
-        var copies: [Waiter] = []
-        if let flight = inFlight.removeValue(forKey: key) {
-            for waiter in flight.waiters.values {
-                do {
-                    try FileManager.default.copyItem(at: sourceURL, to: waiter.destinationURL)
-                    copies.append(waiter)
-                } catch {
-                    waiter.continuation.resume(throwing: error)
-                }
-            }
-        }
-        let outcome = Outcome(requests: 1 + copies.count, settle: settle)
-        for waiter in copies {
-            waiter.continuation.resume(returning: Delivery(url: waiter.destinationURL, outcome: outcome))
-        }
-        return outcome
-    }
-
-    func finishFailure(key: Key, error: Error) {
-        guard let flight = inFlight.removeValue(forKey: key) else { return }
-        for waiter in flight.waiters.values {
-            waiter.continuation.resume(throwing: error)
-        }
-    }
-}
-
-/// A system lookup can outlive the create callback that requested it. Keep a
-/// bounded set of real outstanding calls and retain their evidence for a
-/// retry; a timeout must not pretend that an underlying call was cancelled.
-final class RebuildSourceResolver: @unchecked Sendable {
-    struct Key: Hashable, Sendable {
-        let domain, rootPath, parentID, parentPath, ownerRequestID, lookupID: String
-    }
-    enum Decision {
-        case launch(UUID)
-        case waiting
-        case unavailable
-        case ready(RebuildResolvedSource)
-    }
-    private enum State {
-        case pending(UUID)
-        case ready(RebuildResolvedSource, TimeInterval)
-        case failed(TimeInterval)
-    }
-    private struct ParentKey: Hashable {
-        let domain, rootPath, parentID: String
-        init(_ key: Key) { domain = key.domain; rootPath = key.rootPath; parentID = key.parentID }
-    }
-    private let lock = NSLock()
-    private let maximumPending: Int
-    private let maximumPerParent: Int
-    private let maximumReady: Int
-    private let failureTTL: TimeInterval
-    private var states: [Key: State] = [:]
-    private var pendingCount = 0
-    private var pendingByParent: [ParentKey: Int] = [:]
-    private var eventCounts: [String: Int] = [:]
-
-    init(maximumPending: Int = 8, maximumReady: Int = 1024, failureTTL: TimeInterval = 2, maximumPerParent: Int? = nil) {
-        let perParent = maximumPerParent ?? maximumPending
-        precondition(maximumPending > 0 && maximumReady > 0 && failureTTL > 0 && perParent > 0 && perParent <= maximumPending)
-        self.maximumPending = maximumPending; self.maximumPerParent = perParent; self.maximumReady = maximumReady; self.failureTTL = failureTTL
-    }
-
-    func prepare(_ key: Key, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Decision {
-        lock.withLock {
-            states = states.filter { _, state in
-                switch state { case .pending: return true; case .ready(_, let until), .failed(let until): return until > now }
-            }
-            if let state = states[key] {
-                switch state {
-                case .pending: return .waiting
-                case .failed: return .unavailable
-                case .ready(let proof, _): return .ready(proof)
-                }
-            }
-            let parent = ParentKey(key)
-            guard pendingCount < maximumPending, pendingByParent[parent, default: 0] < maximumPerParent else { return .waiting }
-            let token = UUID(); states[key] = .pending(token); pendingCount += 1
-            pendingByParent[parent, default: 0] += 1
-            return .launch(token)
-        }
-    }
-
-    func finish(_ key: Key, token: UUID, proof: RebuildResolvedSource?, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        lock.withLock {
-            guard case .pending(let current) = states[key], current == token else { return }
-            pendingCount -= 1
-            let parent = ParentKey(key), remaining = pendingByParent[parent, default: 0] - 1
-            if remaining == 0 { pendingByParent.removeValue(forKey: parent) } else { pendingByParent[parent] = remaining }
-            let settled = states.compactMap { (key, state) -> (Key, TimeInterval)? in
-                switch state { case .ready(_, let until), .failed(let until): return (key, until); case .pending: return nil }
-            }
-            if settled.count >= maximumReady, let oldest = settled.min(by: { $0.1 < $1.1 }) { states.removeValue(forKey: oldest.0) }
-            if let proof, proof.requestID == key.lookupID, proof.parentID == key.parentID {
-                states[key] = .ready(proof, now + 300)
-            } else { states[key] = .failed(now + failureTTL) }
-        }
-    }
-
-    func invalidateReady(_ key: Key) {
-        lock.withLock { if case .ready = states[key] { states.removeValue(forKey: key) } }
-    }
-
-    /// Aggregate diagnostics without recording filenames or flooding logs
-    /// during a large import.
-    func sampledCount(_ event: String) -> Int? {
-        lock.withLock {
-            let count = eventCounts[event, default: 0] + 1; eventCounts[event] = count
-            return count <= 8 || count.isMultiple(of: 1000) ? count : nil
-        }
-    }
-}
-
-/// The internal temporary-ID spelling is not a public contract. General
-/// existing-file use is enabled only after two distinct system URL answers in
-/// this process corroborate it; any contradiction fences the entire scope.
-final class RebuildTemporaryIDCorrelation<Value: Hashable & Sendable>: @unchecked Sendable {
-    struct Key: Hashable, Sendable { let domain, rootPath: String }
-    private struct Evidence { var matched = Set<Value>(); var contradicted = false }
-    private let lock = NSLock()
-    private var scopes: [Key: Evidence] = [:]
-    func record(key: Key, requestID: Value, actualID: Value) {
-        lock.withLock {
-            if scopes[key] == nil, scopes.count >= 16 { return }
-            var value = scopes[key] ?? Evidence()
-            if requestID == actualID { if value.matched.count < 8 { value.matched.insert(requestID) } }
-            else { value.contradicted = true }
-            scopes[key] = value
-        }
-    }
-    func allowsExisting(key: Key) -> Bool {
-        lock.withLock { guard let value = scopes[key] else { return false }; return !value.contradicted && value.matched.count >= 2 }
-    }
-}
-typealias RebuildDocumentIDCorrelation = RebuildTemporaryIDCorrelation<UInt32>
-typealias RebuildDirectoryIDCorrelation = RebuildTemporaryIDCorrelation<UInt64>
-
 final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, NSFileProviderIncrementalContentFetching, NSFileProviderCustomAction, @unchecked Sendable {
     private static let reconciliationLog = Logger(subsystem: "com.workbuddy.bindrive", category: "Reconciliation")
     private static let rebuildSourceResolver = RebuildSourceResolver(maximumPerParent: 2)
@@ -303,7 +43,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         Self.reconciliationLog.notice("provider initialized writer=\(self.store != nil) presentation=\(self.presentationStore != nil) workingSet=\(self.workingSetStore != nil) service=\(self.nasService != nil)")
     }
 
-    func invalidate() {}
+    func invalidate() {
+        localRootLock.withLock { cachedLocalRoot = nil }
+    }
 
     func importDidFinish(completionHandler: @escaping () -> Void) {
         let completion = UncheckedSendableBox(completionHandler)
@@ -469,11 +211,16 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     cachedRootActivity = activity
                     return changed
                 }
-                if changed { manager?.signalEnumerator(for: .rootContainer, completionHandler: { _ in }) }
+                if changed { notifyRootActivityChanged() }
             } catch {
                 Self.reconciliationLog.error("root activity refresh deferred; domain identity remains available")
             }
         }
+    }
+
+    // A cosmetic root refresh must not hold the activity refresh gate.
+    private func notifyRootActivityChanged() {
+        manager?.signalEnumerator(for: .rootContainer, completionHandler: { _ in })
     }
 
     func fetchContents(
@@ -1491,7 +1238,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 let writer = try await mutationWriter(store)
                 defer { withExtendedLifetime(writer) {} }
                 if writer.state.mode == .kernel {
-                    guard let nasService, let manager else { throw providerError(.notAuthenticated) }
+                    guard let nasService, manager != nil else { throw providerError(.notAuthenticated) }
                     // Finder owns last-used time. An unchanged set of unsupported fields
                     // leaves those values on disk and completes this metadata request.
                     if newContents == nil, FileProviderItem.areLocalDateFields(changedFields),
@@ -2160,7 +1907,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 let writer = try await mutationWriter(store)
                 defer { withExtendedLifetime(writer) {} }
                 if writer.state.mode == .kernel {
-                    guard let nasService, let manager, let rootID = try await store.rootID() else { throw providerError(.cannotSynchronize) }
+                    guard let nasService, manager != nil, let rootID = try await store.rootID() else { throw providerError(.cannotSynchronize) }
                     let root = try await localGenerationRoot()
                     let scoped = root.startAccessingSecurityScopedResource()
                     defer { if scoped { root.stopAccessingSecurityScopedResource() } }
@@ -2596,15 +2343,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     }
 
     private func localGenerationRoot() async throws -> URL {
-        let root: URL
-        if let cached = localRootLock.withLock({ cachedLocalRoot }) { root = cached }
-        else {
-            guard manager != nil else { throw providerError(.serverUnreachable) }
-            root = try await BoundedValueCallback<URL>.wait(seconds: 3) { [self] completion in
-                self.manager?.getUserVisibleURL(for: .rootContainer, completionHandler: completion)
-            }
-            localRootLock.withLock { cachedLocalRoot = root }
+        if let cached = localRootLock.withLock({ cachedLocalRoot }) { return cached }
+        guard let manager else { throw providerError(.serverUnreachable) }
+        let root = try await BoundedValueCallback<URL>.wait(seconds: 3) { completion in
+            manager.getUserVisibleURL(for: .rootContainer, completionHandler: completion)
         }
+        localRootLock.withLock { cachedLocalRoot = root }
         return root
     }
 
@@ -2889,12 +2633,12 @@ private actor HydrationProgressCoalescer {
             return
         }
         lastReportedAt[attempt.token] = now
-        try? await store.markHydrationProgress(attempt: attempt, bytes: bytes)
+        _ = try? await store.markHydrationProgress(attempt: attempt, bytes: bytes)
     }
 
     func complete(attempt: HydrationAttempt, bytes: Int64, store: MetadataStore) async {
         lastReportedAt.removeValue(forKey: attempt.token)
-        try? await store.markHydrationCompleted(attempt: attempt, bytes: bytes)
+        _ = try? await store.markHydrationCompleted(attempt: attempt, bytes: bytes)
     }
 
     func deferAttempt(_ attempt: HydrationAttempt, store: MetadataStore) async {
@@ -2904,7 +2648,7 @@ private actor HydrationProgressCoalescer {
 
     func fail(attempt: HydrationAttempt, error: String, store: MetadataStore) async {
         lastReportedAt.removeValue(forKey: attempt.token)
-        try? await store.markHydrationFailed(attempt: attempt, error: error)
+        _ = try? await store.markHydrationFailed(attempt: attempt, error: error)
     }
 }
 

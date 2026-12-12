@@ -106,7 +106,7 @@ final class FileProtocolTests: XCTestCase, @unchecked Sendable {
     }
     func testBindingRejectsChangedSizeClientOrParent() async throws {
         let db = try store(), lease = try await lease(db)
-        try await db.bindFileRequest(lease, clientID: "mac", remoteParentID: "root", byteCount: 4)
+        _ = try await db.bindFileRequest(lease, clientID: "mac", remoteParentID: "root", byteCount: 4)
         for (client, parent, size) in [("other", "root", Int64(4)), ("mac", "other", 4), ("mac", "root", 5)] {
             do { _ = try await db.bindFileRequest(lease, clientID: client, remoteParentID: parent, byteCount: size); XCTFail("rebound") }
             catch { XCTAssertEqual(error as? KernelError, .conflict) }

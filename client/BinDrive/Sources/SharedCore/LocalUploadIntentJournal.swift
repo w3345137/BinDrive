@@ -443,9 +443,10 @@ public actor LocalUploadIntentJournal {
                         for (id, path) in pending {
                             sqlite3_reset(update); sqlite3_clear_bindings(update)
                             let parent = Self.parentPath(of: path)
-                            parent.withCString { sqlite3_bind_text(update, 1, $0, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
-                            id.withCString { sqlite3_bind_text(update, 2, $0, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
-                            if sqlite3_step(update) != SQLITE_DONE {
+                            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+                            guard sqlite3_bind_text(update, 1, parent, -1, transient) == SQLITE_OK,
+                                  sqlite3_bind_text(update, 2, id, -1, transient) == SQLITE_OK,
+                                  sqlite3_step(update) == SQLITE_DONE else {
                                 sqlite3_finalize(update)
                                 throw LocalUploadJournalError.sqlite(String(cString: sqlite3_errmsg(raw)))
                             }

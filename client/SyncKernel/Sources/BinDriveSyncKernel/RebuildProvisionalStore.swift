@@ -116,7 +116,7 @@ public actor RebuildProvisionalStore {
 
     public init(ledger: SyncKernelStore, epoch: String, rootIdentity: String,
                 backingSHA256: String, planSHA256: String) async throws {
-        let scope = await ledger.scopeID, domain = await ledger.domainID, ledgerID = await ledger.ledgerID
+        let scope = ledger.scopeID, domain = ledger.domainID, ledgerID = ledger.ledgerID
         guard [scope, domain, ledgerID, epoch, rootIdentity].allSatisfy(KernelEncoding.validToken),
               [backingSHA256, planSHA256].allSatisfy(KernelEncoding.validHash) else { throw KernelError.invalidInput }
         let identity = Identity(scope: scope, domain: domain, ledgerID: ledgerID, epoch: epoch, rootIdentity: rootIdentity,
@@ -125,7 +125,7 @@ public actor RebuildProvisionalStore {
         // Reopen through the kernel's full schema/owner validator; never
         // create a fresh journal beside a missing or older active ledger.
         let checked = try SyncKernelStore(url: url, scopeID: scope, domainID: domain)
-        guard await checked.ledgerID == ledgerID else { throw KernelError.wrongScope }
+        guard checked.ledgerID == ledgerID else { throw KernelError.wrongScope }
         let db = try SQLiteConnection(url: url, create: false)
         try db.execute("PRAGMA journal_mode=WAL"); try db.execute("PRAGMA synchronous=FULL")
         let encoded = try KernelEncoding.encode(identity), contextID = KernelEncoding.hash(Data(encoded.utf8))

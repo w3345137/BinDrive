@@ -93,7 +93,7 @@ extension NASKernelSession {
         let item = try await projectObjectOperation(admitted.id)
         if let retiredOwner {
             guard let version = try await ledger.objectVersion(objectID), version.operationID == admitted.id,
-                  version.record.observation.path == [parent.relativePath, committedName].filter { !$0.isEmpty }.joined(separator: "/"), version.record.observation.sha256 == payload?.sha256,
+                  version.record.observation.path == [parent.relativePath, committedName].filter({ !$0.isEmpty }).joined(separator: "/"), version.record.observation.sha256 == payload?.sha256,
                   LocalInventory.inspect(root: root, relativePath: sourcePath).generation == local.generation else { throw KernelError.conflict }
             try await ledger.adoptConfirmedFileBinding(root: physicalRoot, identity: identity, prior: retiredOwner, successor: version, preserved: preserved)
         }
@@ -661,7 +661,7 @@ extension NASKernelSession {
             }
             reference = current
         }
-        let proof = await KernelNamespaceBaselineProof(epoch: namespace.epoch, sourceSHA256: namespace.sourceSHA256, versionHint: entry.versionHint)
+        let proof = KernelNamespaceBaselineProof(epoch: namespace.epoch, sourceSHA256: namespace.sourceSHA256, versionHint: entry.versionHint)
         let generation = expected.isRoot ? rootIdentity : "namespace:" + entry.versionHint
         let observation = KernelBaselineObservation(domainID: domain, rootIdentity: rootIdentity, parentID: expected.parentID,
             local: .init(objectID: nativeID, path: entry.path, kind: expected.isFolder ? .directory : .file,

@@ -237,16 +237,20 @@ final class RecoveryRegressionTests: XCTestCase {
         XCTAssertEqual(count, 1)
     }
 
-    func testTransferDeltaIgnoresHistoryButIncludesOldTransferCompletion() {
-        func record(_ id: String, start: Double, end: Double?) -> TransferRecord {
-            TransferRecord(id: id, direction: .download, relativePath: id, totalBytes: 1,
-                transferredBytes: 1, status: end == nil ? .active : .completed,
-                startedAt: Date(timeIntervalSince1970: start), updatedAt: Date(timeIntervalSince1970: 1000),
-                completedAt: end.map { Date(timeIntervalSince1970: $0) }, errorMessage: nil)
-        }
-        let records = [record("history", start: 1, end: 2), record("old-finished", start: 3, end: 30), record("new", start: 21, end: nil)]
-        XCTAssertEqual(TransferActivityDelta.changed(records, since: "3|20.0|10.0").map(\.id), ["old-finished", "new"])
-        XCTAssertEqual(TransferActivityDelta.changed(records, since: nil), records)
+    func testTransferDeltaIgnoresHistoryButIncludesOldTransferCompletion() async throws {
+        let (directory, store) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let history = try await store.startTransfer(direction: .download, relativePath: "history", totalBytes: 1)
+        try await store.completeTransfer(id: history, transferredBytes: 1)
+        let old = try await store.startTransfer(direction: .download, relativePath: "old-finished", totalBytes: 1)
+        let cursor = try await store.transferActivityRevision()
+        try await store.completeTransfer(id: old, transferredBytes: 1)
+        _ = try await store.startTransfer(direction: .download, relativePath: "new", totalBytes: 1)
+        let target = try await store.transferActivityRevision()
+        let delta = try await store.transferActivityDelta(after: cursor, through: target)
+        XCTAssertEqual(delta, .paths(["new", "old-finished"]))
+        let legacy = try await store.transferActivityDelta(after: "3|20.0|10.0", through: target)
+        XCTAssertEqual(legacy, .requiresFullEnumeration)
     }
 
     func testFailedOldActionsDoNotStarveNewOnesAndStaleCompletionCannotEraseRetry() async throws {
@@ -341,11 +345,13 @@ final class RecoveryRegressionTests: XCTestCase {
         }
         let probe = Probe()
         let requests = OutstandingSystemRequestCoordinator<Bool>(maximumPending: 2)
-        func timeout(_ key: String, capacity: Int) async {
+        @MainActor func timeout(_ key: String, capacity: Int) async {
             do {
-                _ = try await requests.request(key: key, maximumForCaller: capacity, seconds: 0.01) { probe.record($0) }
-                XCTFail("a request without a callback cannot complete")
-            } catch { XCTAssertEqual((error as NSError).code, NSURLErrorTimedOut) }
+                let result = try await requests.request(key: key, maximumForCaller: capacity, seconds: 0.01, start: probe.record)
+                XCTFail("Unexpected callback result \(result)")
+            } catch {
+                XCTAssertEqual((error as NSError).code, NSURLErrorTimedOut)
+            }
         }
         await timeout("a", capacity: 1)
         await timeout("a", capacity: 1)

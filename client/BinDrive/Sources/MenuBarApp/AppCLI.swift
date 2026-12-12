@@ -655,7 +655,7 @@ enum AppCLI {
         let result: [String: Any] = ["authenticated": true, "protocol": health.protocolVersion,
             "writeEnabled": health.writeEnabled, "capabilities": health.capabilities,
             "certificateExpiresAt": material.profile.expiresAt, "userPaused": SyncPauseState.isPaused,
-            "clientID": material.profile.clientID, "transport": material.profile.transport,
+            "clientID": material.profile.clientID, "transport": material.profile.transport ?? "tsnet",
             "host": material.profile.host, "port": material.profile.port, "serviceID": material.profile.serviceID]
         print(String(decoding: try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]), as: UTF8.self))
     }

@@ -36,7 +36,7 @@ public enum LocalInventory {
         var fsid = volume.f_fsid, buffer = [CChar](repeating: 0, count: 4096)
         let length = fsgetpath(&buffer, buffer.count, &fsid, inode)
         guard length > 0, length < buffer.count else { return nil }
-        let resolved = URL(fileURLWithPath: String(cString: buffer)).standardizedFileURL
+        let resolved = URL(fileURLWithPath: String(decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)).standardizedFileURL
         let rootPath = root.standardizedFileURL.path, path = resolved.path
         guard path.hasPrefix(rootPath + "/") else { return nil }
         let relative = String(path.dropFirst(rootPath.count + 1))

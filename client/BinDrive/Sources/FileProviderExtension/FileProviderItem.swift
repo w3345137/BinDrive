@@ -232,19 +232,18 @@ final class FileProviderItem: NSObject, NSFileProviderItem, NSFileProviderItemDe
     }
 
     var capabilities: NSFileProviderItemCapabilities {
-        var caps: NSFileProviderItemCapabilities
-        if itemIdentifier == .trashContainer {
-            caps = supportsWriting
-                ? [.allowsReading, .allowsContentEnumerating, .allowsAddingSubItems]
-                : [.allowsReading, .allowsContentEnumerating]
-        } else if !supportsWriting {
-            caps = contentType == .folder
-                ? [.allowsReading, .allowsContentEnumerating, .allowsEvicting]
-                : [.allowsReading, .allowsEvicting]
-        } else {
-            caps = contentType == .folder
-                ? [.allowsReading, .allowsContentEnumerating, .allowsRenaming, .allowsReparenting, .allowsAddingSubItems, .allowsTrashing, .allowsDeleting, .allowsEvicting]
-                : [.allowsReading, .allowsWriting, .allowsRenaming, .allowsReparenting, .allowsTrashing, .allowsDeleting, .allowsEvicting]
+        let folder = contentType == .folder
+        let trash = itemIdentifier == .trashContainer
+        var caps: NSFileProviderItemCapabilities = [.allowsReading]
+        if folder { caps.insert(.allowsContentEnumerating) }
+        // Keep the existing Finder capability for committed items. Pinned
+        // content and pending local bodies have separate release policies.
+        if !trash { caps.insert(.allowsEvicting) }
+        if supportsWriting {
+            caps.insert(folder ? .allowsAddingSubItems : .allowsWriting)
+            if !trash {
+                caps.formUnion([.allowsRenaming, .allowsReparenting, .allowsTrashing, .allowsDeleting])
+            }
         }
         if let permissions = remotePermissions {
             if !permissions.canRead {

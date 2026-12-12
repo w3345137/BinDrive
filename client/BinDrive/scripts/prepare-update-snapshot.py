@@ -221,7 +221,7 @@ def main() -> int:
         total = sum(entry["bytes"] for entry in files.values())
         print(f"快照完成：{args.output}")
         print(f"  {len(files)} 个文件，{total / 1048576:.1f} MB；"
-              f"未复制胶囊 {manifest['payloads']['entries']} 个（保留原位）")
+              f"原位保留捕获目录条目，内核 {manifest['kernelPayloads']['entries']} 个，旧版 {manifest['payloads']['entries']} 个")
         return 0
     except (OSError, ValueError, KeyError, sqlite3.DatabaseError,
             subprocess.CalledProcessError) as error:

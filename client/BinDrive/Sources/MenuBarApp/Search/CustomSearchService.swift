@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import Security
+import LocalAuthentication
 import BinDriveCore
 
 struct CustomSearchCredential: Codable, Sendable {
@@ -140,12 +141,14 @@ actor CustomSearchService {
             throw CustomSearchFailure(text: "自定义搜索已关闭或配置已变更")
         }
         var secrets: [String: String] = [:]
+        let authentication = LAContext()
+        authentication.interactionNotAllowed = true
         for reference in provider.secrets {
             let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: reference.service, kSecAttrAccount as String: reference.account,
                 kSecAttrAccessGroup as String: BinDrivePaths.keychainAccessGroupIdentifier,
                 kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne,
-                kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail]
+                kSecUseAuthenticationContext as String: authentication]
             var value: CFTypeRef?
             guard SecItemCopyMatching(query as CFDictionary, &value) == errSecSuccess,
                   let data = value as? Data, let text = String(data: data, encoding: .utf8) else {

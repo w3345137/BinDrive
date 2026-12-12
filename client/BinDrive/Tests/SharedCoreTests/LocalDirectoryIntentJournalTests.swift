@@ -164,9 +164,10 @@ final class LocalDirectoryIntentJournalTests: XCTestCase {
         ] {
             var statement: OpaquePointer?
             XCTAssertEqual(sqlite3_prepare_v2(raw, "UPDATE local_directory_jobs SET state=?,error_detail=? WHERE id=?", -1, &statement, nil), SQLITE_OK)
-            state.withCString { sqlite3_bind_text(statement, 1, $0, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
-            detail.withCString { sqlite3_bind_text(statement, 2, $0, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
-            item.id.withCString { sqlite3_bind_text(statement, 3, $0, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            for (i, value) in [state, detail, item.id].enumerated() {
+                XCTAssertEqual(sqlite3_bind_text(statement, Int32(i + 1), value, -1, transient), SQLITE_OK)
+            }
             XCTAssertEqual(sqlite3_step(statement), SQLITE_DONE)
             sqlite3_finalize(statement)
         }

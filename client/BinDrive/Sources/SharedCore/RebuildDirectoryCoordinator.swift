@@ -17,7 +17,7 @@ public final class RebuildDirectoryCoordinator: @unchecked Sendable {
 
         func start(url: URL, verify: @escaping @Sendable (URL) throws -> Void,
                    completion: @escaping @Sendable (Error?) -> Void) {
-            DispatchQueue.global(qos: .utility).async { [coordinator] in
+            DispatchQueue.global(qos: .utility).async { [self] in
                 var coordinationError: NSError?
                 var verificationError: Error?
                 var entered = false

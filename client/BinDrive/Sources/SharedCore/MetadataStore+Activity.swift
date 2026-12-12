@@ -485,7 +485,6 @@ extension MetadataStore {
     /// Retire only the presentation of preflight connectivity failures after
     /// an authenticated request to this NAS/share succeeds. This neither
     /// completes a download nor changes its queue, policy, bytes or history.
-    @discardableResult
     public func markRetryableTransportFailure(transferID: String) throws {
         let statement = try prepare("INSERT OR IGNORE INTO transfer_transport_failures(transfer_id) SELECT id FROM transfer_history WHERE id=? AND status='failed'")
         defer { sqlite3_finalize(statement) }

@@ -408,16 +408,6 @@ public enum TransferActivityDelta: Sendable, Equatable {
         }
         return paths.sorted()
     }
-
-    @available(*, deprecated, message: "Legacy clock anchors only; use MetadataStore.transferActivityDelta(after:through:) for semantic revisions")
-    public static func changed(_ records: [TransferRecord], since revision: String?) -> [TransferRecord] {
-        guard let parts = revision?.split(separator: "|"), parts.count == 3,
-              let started = Double(parts[1]), let completed = Double(parts[2]) else { return records }
-        return records.filter {
-            $0.startedAt.timeIntervalSince1970 > started ||
-            ($0.completedAt?.timeIntervalSince1970 ?? 0) > completed
-        }
-    }
 }
 
 /// Overall completion of the user's retained-local files, measured by actual materialization.

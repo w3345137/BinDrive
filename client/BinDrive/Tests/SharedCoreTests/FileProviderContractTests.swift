@@ -38,7 +38,7 @@ final class FileProviderContractTests: XCTestCase {
         XCTAssertEqual(item.pendingFields, fields)
         XCTAssertFalse(item.isUploaded)
         XCTAssertFalse(item.isDownloaded)
-        XCTAssertFalse(item.capabilities.contains(.allowsEvicting))
+        XCTAssertEqual(item.capabilities, [.allowsReading])
         let observed = try RebuildProvisionalItem(reservation: reservation, localBodyObserved: true)
         XCTAssertTrue(observed.isDownloaded)
         XCTAssertEqual(item.itemVersion.contentVersion, observed.itemVersion.contentVersion)
@@ -100,7 +100,7 @@ final class FileProviderContractTests: XCTestCase {
                 body: body, protectedPayload: nil, template: snapshot.encoded(), lock: lock)
             let item = try RebuildProvisionalItem(reservation: reservation, localBodyObserved: true)
             XCTAssertFalse(item.isUploaded)
-            XCTAssertFalse(item.capabilities.contains(.allowsEvicting))
+            XCTAssertEqual(item.capabilities, body == .directory ? [.allowsReading, .allowsContentEnumerating, .allowsAddingSubItems] : [.allowsReading])
             XCTAssertEqual(item.isDownloaded, body == .directory)
             XCTAssertEqual(item.capabilities.contains(.allowsAddingSubItems), body == .directory)
         }
@@ -113,7 +113,7 @@ final class FileProviderContractTests: XCTestCase {
                                                  protectedPayload: nil, template: unknown.encoded(), lock: lock)
         let pending = try RebuildProvisionalItem(reservation: reserved)
         XCTAssertFalse(pending.isUploaded)
-        XCTAssertFalse(pending.capabilities.contains(.allowsEvicting))
+        XCTAssertEqual(pending.capabilities, [.allowsReading])
         XCTAssertEqual(pending.contentPolicy.rawValue, AvailabilityPolicy.availableEvictable.contentPolicyRawValue)
         XCTAssertTrue(pending.responds(to: NSSelectorFromString("fileSystemFlags")))
         XCTAssertFalse(pending.responds(to: NSSelectorFromString("tagData")))
@@ -1002,5 +1002,24 @@ extension FileProviderContractTests {
         try await store.failTransfer(id: dl2, error: "内核指定版本下载失败：NAS 链路短暂波动，请稍后重试")
         let retired = try await store.reconcileRecoveredTransportPresentation(before: Date().addingTimeInterval(5))
         XCTAssertEqual(retired, 1)
+    }
+}
+
+extension FileProviderContractTests {
+    func testSimultaneousCompletionClaimsCallbackOnce() {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var calls = 0
+            func record() { lock.withLock { calls += 1 } }
+            var count: Int { lock.withLock { calls } }
+        }
+        let counter = Counter()
+        let completion = FileProviderFetchCompletion { _, _, _ in counter.record() }
+        DispatchQueue.concurrentPerform(iterations: 64) { index in
+            completion.value(nil, nil, index.isMultiple(of: 2) ? CancellationError() : nil)
+        }
+        XCTAssertEqual(counter.count, 1)
+        XCTAssertTrue(completion.hasReplied)
+        XCTAssertFalse(completion.value(nil, nil, nil))
     }
 }

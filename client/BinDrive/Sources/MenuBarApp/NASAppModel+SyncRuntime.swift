@@ -459,7 +459,7 @@ extension AppModel {
                     if recovered > 0 {
                         recoverySignalled = false
                         NSLog("BinDrive retired %ld authenticated transport failure presentations; history retained", recovered)
-                        manager.signalEnumerator(for: .workingSet, completionHandler: { _ in })
+                        manager.enqueueFinderRefresh(.workingSet)
                     }
                     if SyncPauseState.isPaused {
                         // A healthy connection is not permission to wake the
@@ -481,13 +481,7 @@ extension AppModel {
                             // The system may keep this cosmetic acknowledgement
                             // pending while reconciling a large directory. It
                             // must not hold the transport recovery loop.
-                            manager.signalEnumerator(for: .rootContainer, completionHandler: { _ in })
-                            manager.signalEnumerator(for: .workingSet, completionHandler: { error in
-                                if let error {
-                                    let failure = error as NSError
-                                    NSLog("BinDrive recovery refresh unavailable domain=%@ code=%ld", failure.domain, failure.code)
-                                }
-                            })
+                            manager.enqueueFinderRefresh(.rootContainer, .workingSet)
                             // Historical metadata replay has its own task. Up to
                             // 32 system callbacks can each wait ten seconds;
                             // they must never occupy this health/retry loop.
@@ -547,4 +541,18 @@ extension AppModel {
         }
     }
 
+}
+
+// Best-effort display notifications have no bearing on a committed operation.
+// Send them without holding the transfer, recovery or CLI task open.
+extension NSFileProviderManager {
+    func enqueueFinderRefresh(_ identifiers: NSFileProviderItemIdentifier...) {
+        for identifier in identifiers {
+            signalEnumerator(for: identifier) { error in
+                if let failure = error as NSError? {
+                    NSLog("BinDrive Finder refresh deferred domain=%@ code=%ld", failure.domain, failure.code)
+                }
+            }
+        }
+    }
 }

@@ -113,11 +113,12 @@ final class HydrationQueueTests: XCTestCase {
         let now = Date()
         let reservedFirst = try await store.reserveHydrationCandidates(limit: 1, now: now)
         XCTAssertEqual(reservedFirst.map(\.remoteID), ["first"])
-        try await store.markHydrationFailed(
+        let failed = try await store.markHydrationFailed(
             attempt: XCTUnwrap(reservedFirst.first?.attempt),
             error: "The file couldn’t be opened.",
             now: now
         )
+        XCTAssertTrue(failed)
         let reservedSecond = try await store.reserveHydrationCandidates(limit: 1, now: now)
         XCTAssertEqual(reservedSecond.map(\.remoteID), ["second"])
     }

@@ -86,12 +86,12 @@ public enum TopProcessesProbe {
     public static func displayName(for pid: Int32) -> String {
         var buffer = [CChar](repeating: 0, count: 1024)
         if proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 {
-            let last = URL(fileURLWithPath: String(cString: buffer)).lastPathComponent
+            let last = URL(fileURLWithPath: String(decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)).lastPathComponent
             if !last.isEmpty { return last }
         }
         var nameBuffer = [CChar](repeating: 0, count: 64)
         if proc_name(pid, &nameBuffer, UInt32(nameBuffer.count)) > 0 {
-            return String(cString: nameBuffer)
+            return String(decoding: nameBuffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
         }
         return "pid \(pid)"
     }

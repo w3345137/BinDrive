@@ -851,7 +851,7 @@ final class AppModel {
             guard let store = try? await MetadataStore.open(databaseURL: BinDrivePaths.metadataDatabaseURL(
                 domainIdentifier: BinDrivePaths.nasDomainIdentifier
             )) else { return }
-            try? await store.clearFinishedActivityHistory()
+            _ = try? await store.clearFinishedActivityHistory()
             nasDownloadTransfers.removeAll { $0.status != .active }
             nasUploadTransfers.removeAll { $0.status != .active }
             nasNamespaceActivities.removeAll { $0.status != .active }
@@ -911,8 +911,7 @@ final class AppModel {
                     }
                 }
             }
-            manager.signalEnumerator(for: .workingSet, completionHandler: { _ in })
-            manager.signalEnumerator(for: .rootContainer, completionHandler: { _ in })
+            manager.enqueueFinderRefresh(.workingSet, .rootContainer)
         }
     }
 
@@ -1342,13 +1341,8 @@ final class AppModel {
 
 
     func configureNASFromStandardInput() {
-        do {
-            fputs("公开版请在 BinDrive 的 NAS 设置向导中配置连接。\n", stderr)
-            exit(EXIT_FAILURE)
-        } catch {
-            fputs("BinDrive NAS 配置失败：\(error.localizedDescription)\n", stderr)
-            exit(EXIT_FAILURE)
-        }
+        fputs("请在 BinDrive 的 NAS 设置向导中配置连接。\n", stderr)
+        exit(EXIT_FAILURE)
     }
 
     func validateFileProviderRootFromCLI() async {

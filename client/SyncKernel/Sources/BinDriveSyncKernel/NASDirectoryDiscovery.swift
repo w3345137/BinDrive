@@ -49,7 +49,7 @@ public enum NASDirectoryDiscoveryReceiver {
     /// records both every hint and the corresponding cursor.
     public static func receiveNext(scope: String, client: String, limit: Int = 128,
                                    ledger: SyncKernelStore, transport: any NASDirectoryDiscoveryTransport) async throws -> Int {
-        guard await ledger.scopeID == scope else { throw KernelError.wrongScope }
+        guard ledger.scopeID == scope else { throw KernelError.wrongScope }
         let cursor = try await ledger.discoveryCursor(clientID: client)
         try Task.checkCancellation()
         let page = try await transport.discoveryChanges(scope: scope, client: client, after: cursor, limit: limit)

@@ -328,7 +328,7 @@ extension AppModel {
                     )
                     _ = try? await store.recordRemoteChangeIDs([entry.intent.itemID])
                     if let manager = NSFileProviderManager(for: Self.nasDomain) {
-                        manager.signalEnumerator(for: .workingSet) { _ in }
+                        manager.enqueueFinderRefresh(.workingSet)
                     }
                     ReleaseIntentQueue.remove(entry.url)
                 } catch {

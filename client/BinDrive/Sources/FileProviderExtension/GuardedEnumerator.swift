@@ -105,7 +105,7 @@ final class GuardedEnumerator: NSObject, NSFileProviderEnumerator, @unchecked Se
             _ = await task.result
             guard let self else { return }
             self.taskLock.withLock {
-                self.trackedTasks.remove(task)
+                _ = self.trackedTasks.remove(task)
             }
         }
     }

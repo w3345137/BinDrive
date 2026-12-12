@@ -123,7 +123,7 @@ actor SearchService {
     }
 
     private func deduplicate(_ values: [LauncherResult]) -> [LauncherResult] {
-        var order: [LauncherResultKind: Int] = [.application: 0, .localFile: 1, .nasFile: 2]
+        let order: [LauncherResultKind: Int] = [.application: 0, .localFile: 1, .nasFile: 2]
         // Sort before merging so a File Provider item wins over the matching
         // NAS index row and remains directly openable from its local URL.
         let preferred = values.sorted { lhs, rhs in

@@ -64,7 +64,7 @@ done <<< "$(ls -td "$FAST_ROOT"/*.xcarchive 2>/dev/null)"
 
 fi
 
-# 5) 超出保留份数的回退 App
+# 仅轮换能验证身份的回退包
 i=0
 while IFS= read -r d; do
   [ -z "$d" ] && continue
@@ -74,9 +74,7 @@ while IFS= read -r d; do
   i=$((i + 1))
   if [[ -n "$KEEP_ROLLBACK_BUILD" && "$d" == "$KEEP_ROLLBACK_PATH" ]]; then continue; fi
   if [[ -n "$KEEP_ROLLBACK_BUILD" ]] || [ "$i" -gt "$KEEP_ROLLBACKS" ]; then
-    bundle_id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$d/Contents/Info.plist" 2>/dev/null || true)
-    [ "$bundle_id" = 'com.workbuddy.bindrive' ] || continue
-    if ps -axo comm= | grep -Fq "$d/Contents/"; then continue; fi
+    if ps -axo comm= | grep -F "$d/Contents/" >/dev/null; then continue; fi
     remove "$d"
   fi
 done <<< "$(ls -td /Applications/BinDrive-*.retired.app 2>/dev/null)"

@@ -2,9 +2,9 @@
 # 本机更新：构建、状态快照、同卷交换应用包，再从系统读取 Finder 根目录。
 #
 # 用法：
-#   scripts/update-local.sh --build 620            # 默认快速通道：arm64 + Developer ID，不打包 DMG
-#   scripts/update-local.sh --build 620 --build-only # 仅准备签名候选，稍后用 --skip-build 安装
-#   scripts/update-local.sh --build 620 --package  # 需要分发时走完整打包（DMG，双架构）
+#   scripts/update-local.sh --build 960            # 默认快速通道：arm64 + Developer ID，不打包 DMG
+#   scripts/update-local.sh --build 960 --build-only # 仅准备签名候选，稍后用 --skip-build 安装
+#   scripts/update-local.sh --build 960 --package  # 需要分发时走完整打包（DMG，双架构）
 #
 # 与旧流程的差别：
 #   * 本机替换不再做 DMG/公证/Sparkle 条目，只保留 Developer ID 签名；
@@ -23,7 +23,6 @@ SIGNED_CANDIDATE=""
 BUILD_ONLY=0
 KEEP_ROLLBACK_BUILD=""
 CLOUD_ROOT="${BINDRIVE_SYNC_ROOT:-$HOME/Library/CloudStorage/BinDrive-BinDrive}"
-
 WORK="$(cd "$PROJECT_DIR/../.." && pwd)/work"
 FAST_ROOT="$WORK/local-update"
 TEAM_ID="$(awk -F': *' '/^[[:space:]]*DEVELOPMENT_TEAM:/{print $2; exit}' "$PROJECT_DIR/project.yml")"
@@ -88,7 +87,7 @@ else
   ARCHIVE="$FAST_ROOT/Candidate.xcarchive"
   EXPORT="$FAST_ROOT/export-candidate"
   rm -rf "$ARCHIVE" "$EXPORT"
-  xcodebuild archive -project "$PROJECT_DIR/BinDrive.xcodeproj" -scheme BinDrive \
+  xcodebuild archive -jobs 2 -project "$PROJECT_DIR/BinDrive.xcodeproj" -scheme BinDrive \
     -configuration Release -destination 'platform=macOS' \
     -derivedDataPath "$FAST_ROOT/DerivedData.noindex" -archivePath "$ARCHIVE" \
     CURRENT_PROJECT_VERSION="$BUILD" MARKETING_VERSION="$VERSION" \
@@ -175,7 +174,7 @@ if pgrep -f "$MAIN_PROCS" >/dev/null 2>&1; then
 fi
 BACKUP="$WORK/local-upgrade-$BUILD-$(date +%Y%m%d-%H%M%S)"
 # 只快照回退真正需要的部分：数据库、偏好、Tailscale 状态、旧 App。
-# 上传胶囊（约 118 GB）留在原位，替换 App 不会改动它们。
+# 已捕获的待上传正文留在原位，替换 App 不会改动它们。
 python3 "$PROJECT_DIR/scripts/prepare-update-snapshot.py" \
   --installed "$INSTALLED" --output "$BACKUP" --skip-app --managed-retention
 # The old build stays recoverable at STAGE until the replacement is ready.

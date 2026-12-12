@@ -169,6 +169,28 @@ class SnapshotRetentionTests(unittest.TestCase):
                             "--root", str(root), "--keep", str(current)], check=True)
             self.assertEqual((before / name).read_bytes(), b"fixture")
 
+    def test_only_redundant_complete_managed_state_is_retired(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "local-upgrade-current"
+            for tag in ("current", "prior", "with-body", "linked", "rollback"):
+                folder = root / ("local-upgrade-" + tag)
+                folder.mkdir()
+                (folder / "metadata-nas.sqlite").write_bytes(b"fixture")
+                (folder / "manifest.json").write_text(json.dumps({
+                    "kind": "slim-update-snapshot", "retentionClass": "local-update-state-v1",
+                    "sourceBuild": 42 if tag == "rollback" else 50,
+                    "databaseSnapshot": "common-sqlite-read-point",
+                    "files": {"metadata-nas.sqlite": {"bytes": 7}}
+                }))
+            (root / "local-upgrade-with-body/body").write_text("not uploaded")
+            (root / "local-upgrade-linked/link").symlink_to(target)
+            subprocess.run(["python3", str(SCRIPT.with_name("prune-managed-update-snapshots.py")),
+                            "--root", str(root), "--keep", str(target), "--keep-source-build", "42"],
+                           check=True, capture_output=True)
+            self.assertEqual({path.name for path in root.iterdir()},
+                             {"local-upgrade-" + tag for tag in ("current", "with-body", "linked", "rollback")})
+
 
 if __name__ == "__main__":
     unittest.main()

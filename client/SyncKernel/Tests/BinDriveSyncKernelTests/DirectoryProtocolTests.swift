@@ -82,7 +82,7 @@ final class DirectoryProtocolTests: XCTestCase, @unchecked Sendable {
     }
     func testChangedClientOrParentCannotRebindLeasedOperation() async throws {
         let db = try store(), first = try await lease(db)
-        try await db.bindDirectoryRequest(first, clientID: "mac", remoteParentID: "root")
+        _ = try await db.bindDirectoryRequest(first, clientID: "mac", remoteParentID: "root")
         for (client, parent) in [("other", "root"), ("mac", "other-root")] {
             do { _ = try await db.bindDirectoryRequest(first, clientID: client, remoteParentID: parent); XCTFail("rebound") }
             catch { XCTAssertEqual(error as? KernelError, .conflict) }

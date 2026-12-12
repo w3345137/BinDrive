@@ -105,8 +105,7 @@ extension AppCLI {
             }
         }
         if let manager = NSFileProviderManager(for: AppModel.nasDomain) {
-            manager.signalEnumerator(for: .workingSet, completionHandler: { _ in })
-            manager.signalEnumerator(for: parent.isRoot ? .rootContainer : .init(parent.id), completionHandler: { _ in })
+            manager.enqueueFinderRefresh(.workingSet, parent.isRoot ? .rootContainer : .init(parent.id))
         }
         let report: [String: Any] = ["folderPath": folder.relativePath, "items": results,
             "originalNativeJobsModified": false]
