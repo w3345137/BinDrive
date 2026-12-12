@@ -89,16 +89,7 @@ extension MetadataStore {
     }
 
     public func resolveFinderCreationFailure(requestID: String) throws {
-        let statement = try prepare("""
-            UPDATE transfer_history SET status='completed', transferred_bytes=total_bytes,
-                updated_at=?, completed_at=?, error_message=NULL WHERE id=? AND status='failed'
-            """)
-        defer { sqlite3_finalize(statement) }
-        let now = Date().timeIntervalSince1970
-        sqlite3_bind_double(statement, 1, now)
-        sqlite3_bind_double(statement, 2, now)
-        bind("kernel:finder-create:" + requestID, to: 3, in: statement)
-        try stepDone(statement)
+        _ = try reconcileRetriedUploadPresentation(transferIDs: ["kernel:finder-create:" + requestID])
     }
 
     public func completeTransfer(
@@ -126,6 +117,16 @@ extension MetadataStore {
 
     /// A cancelled download has no unsent local changes. Upload cancellation
     /// remains a failure until its local payload has reached the server.
+    public func deferDownloadTransfer(id: String, reason: String, now: Date = Date()) throws {
+        let statement = try prepare("UPDATE transfer_history SET status='cancelled',updated_at=?,completed_at=?,error_message=? WHERE id=? AND direction='download' AND status='active'")
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_double(statement, 1, now.timeIntervalSince1970)
+        sqlite3_bind_double(statement, 2, now.timeIntervalSince1970)
+        bind(NASActivityMessage.waitingForRetry + " · " + reason, to: 3, in: statement)
+        bind(id, to: 4, in: statement)
+        try stepDone(statement)
+    }
+
     public func failTransfer(id: String, error: Error, now: Date = Date()) throws {
         let nsError = error as NSError
         let cancelled = error is CancellationError ||
@@ -251,7 +252,7 @@ extension MetadataStore {
                    (SELECT source FROM transfer_request_context WHERE transfer_id=ranked.id)
               FROM ranked
               \(currentJoin)
-             WHERE ranked.path_rank = 1
+             WHERE ranked.path_rank = 1 \(reconcileRetiredStatus && direction == .download ? "AND " + NASUploadPolicy.syncableFileSQL("ranked.relative_path") : "")
              ORDER BY (ranked.status='active') DESC, ranked.updated_at DESC, ranked.started_at DESC
              LIMIT ?
             """
@@ -508,12 +509,45 @@ extension MetadataStore {
                  OR error_message LIKE '%发生SSL错误，无法建立到该服务器的安全连接%'
                  OR error_message LIKE '%kCFErrorDomainCFNetwork%'
                  OR error_message LIKE '%NASServiceError错误7%'
+                 OR error_message LIKE '%NAS 链路短暂波动%'
                  OR error_message LIKE '%NSURLErrorDomain错误-1001%')))
             """)
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_double(statement, 1, recoveryStartedAt.timeIntervalSince1970)
         try stepDone(statement)
         return Int(sqlite3_changes(connection))
+    }
+
+    /// Retires failed download rows in `transfer_current` when the user triggers
+    /// manual retry so stale single-file errors clear immediately while keeping
+    /// `transfer_history` intact, and returns the distinct relative paths to
+    /// re-request via File Provider.
+    public func retireFailedDownloadsForManualRetry(before cutoff: Date = Date(), limit: Int = 20) throws -> [String] {
+        guard limit > 0 else { return [] }
+        let select = try prepare("""
+            SELECT DISTINCT relative_path
+              FROM transfer_current
+             WHERE direction='download' AND status='failed' AND updated_at <= ?
+             ORDER BY updated_at DESC
+             LIMIT ?
+            """)
+        defer { sqlite3_finalize(select) }
+        sqlite3_bind_double(select, 1, cutoff.timeIntervalSince1970)
+        sqlite3_bind_int64(select, 2, Int64(limit))
+        var paths: [String] = []
+        while sqlite3_step(select) == SQLITE_ROW {
+            if let path = textColumn(select, index: 0), !path.isEmpty {
+                paths.append(path)
+            }
+        }
+        let retire = try prepare("""
+            UPDATE transfer_current SET status='cancelled'
+             WHERE direction='download' AND status='failed' AND updated_at <= ?
+            """)
+        defer { sqlite3_finalize(retire) }
+        sqlite3_bind_double(retire, 1, cutoff.timeIntervalSince1970)
+        try stepDone(retire)
+        return paths
     }
 
     /// Maintenance belongs to a background writer, never to presentation reads.
@@ -682,7 +716,7 @@ extension MetadataStore {
                    status, started_at, updated_at, completed_at, error_message,
                    (SELECT source FROM transfer_request_context WHERE transfer_id=transfer_current.id)
               FROM transfer_current
-             WHERE \(includeCompleted ? "1" : unfinished)
+             WHERE \(includeCompleted ? "1" : unfinished) AND (direction != 'download' OR \(NASUploadPolicy.syncableFileSQL("relative_path")))
              ORDER BY started_at DESC, id
             """
         )

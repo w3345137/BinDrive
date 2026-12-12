@@ -32,6 +32,7 @@ type Client struct {
 	requestID              uint64
 	sessionGeneration      uint64
 	lastNetworkRepair      time.Time
+	lastRebind             time.Time
 	server                 *tsnet.Server
 	http                   *http.Client
 	sid                    string
@@ -40,6 +41,7 @@ type Client struct {
 	base                   string
 	activeCancel           context.CancelFunc
 	stream                 net.Listener
+	streamStop             context.CancelFunc
 	streamToken            string
 	directPeer             string
 	directOK               bool
@@ -53,6 +55,7 @@ type Client struct {
 func NewClient(stateDir string) *Client {
 	return &Client{server: &tsnet.Server{Dir: stateDir, Hostname: "bindrive-ios", Logf: func(string, ...any) {}, UserLogf: func(string, ...any) {}}}
 }
+
 func (c *Client) Start() error { return c.server.Start() }
 
 // SetAuthKey lets a fresh node join the tailnet without interactive browser
@@ -83,6 +86,10 @@ func (c *Client) Close() error {
 	if c.http != nil {
 		c.http.CloseIdleConnections()
 	}
+	if c.streamStop != nil {
+		c.streamStop()
+		c.streamStop = nil
+	}
 	if c.stream != nil {
 		c.stream.Close()
 		c.stream = nil
@@ -92,6 +99,9 @@ func (c *Client) Close() error {
 	c.directProbeGeneration++
 	c.directProbeInFlight = false
 	c.mu.Unlock()
+	if c.server == nil {
+		return nil
+	}
 	return c.server.Close()
 }
 func (c *Client) Cancel() {

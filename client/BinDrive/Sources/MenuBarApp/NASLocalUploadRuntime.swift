@@ -9,13 +9,14 @@ import BinDriveAuth
 /// Reporting them through the transfer error channel ignored that difference
 /// and pinned the menu bar to "unresolved transfer problem" indefinitely.
 struct KernelLaneIssue: LocalizedError {
-    let lanes: [String]
+    let reasons: [String: String]
     var errorDescription: String? {
         let names = ["projections": "Finder 状态更新", "remote": "远端变更", "discovery": "目录发现", "dispatch": "操作派发",
                      "local": "本地变更", "baselines": "基线核对", "conflicts": "冲突核对",
                      "provisionalObservation": "临时文件检查", "provisionalBinding": "临时文件绑定",
                      "provisionalLocal": "临时文件处理", "provisionalRetirement": "临时文件收尾"]
-        return lanes.sorted().map { names[$0] ?? $0 }.joined(separator: "、") + "遇到问题，后台正在重试"
+        let details = reasons.keys.sorted().map { "\(names[$0] ?? $0) · \(reasons[$0] ?? "")" }
+        return details.joined(separator: "，") + "。后台正在重试"
     }
 }
 
@@ -75,8 +76,9 @@ struct KernelLaneIssue: LocalizedError {
                     guard let configuration = try SharedNASConfigurationStore.loadConfiguration(),
                           (SynologyNASService.kernelScopeIdentifier() ?? configuration.localUploadScopeID) == expectedScope else { throw LocalUploadExecutionIssue.scopeChanged }
                     let storage = try BinDrivePaths.localUploadDirectoryURL()
-                    if try SyncWriterFence.production().state().mode == .kernel {
-                        let engine = try await NASKernelSession.open(catalog: store, scopeID: expectedScope, role: .background, root: location)
+                    let writer = try await NASKernelSession.activeWriter(catalog: store)
+                    if writer.state.mode == .kernel {
+                        let engine = try await NASKernelSession.open(catalog: store, scopeID: expectedScope, role: .background, root: location, writer: writer)
                         try Task.checkCancellation()
                         guard !stopped, generation == token else { throw CancellationError() }
                         try writeState("running-kernel")
@@ -88,9 +90,9 @@ struct KernelLaneIssue: LocalizedError {
                             // soon as the lane makes progress again.
                         }, laneHealth: { [weak self] failing in
                             Task { @MainActor [weak self] in
-                                guard let self else { return }
+                                guard let self, self.generation == token, !self.stopped else { return }
                                 if failing.isEmpty { self.failed(nil) }
-                                else { self.failed(KernelLaneIssue(lanes: Array(failing))) }
+                                else { self.failed(KernelLaneIssue(reasons: failing)) }
                             }
                         })
                         guard !stopped, generation == token, !Task.isCancelled else {
@@ -100,7 +102,7 @@ struct KernelLaneIssue: LocalizedError {
                         kernelCoordinator = engine; root = location; holdsSecurityScope = scoped
                         visibleRoot = nil
                         let marker = storage.appendingPathComponent("Kernel/reimport-epoch.json")
-                        if FileManager.default.fileExists(atPath: marker.path) {
+                        if engine.hasRebuildImportPlan, FileManager.default.fileExists(atPath: marker.path) {
                             let scheduler = NASRebuildImportScheduler(store: store, root: location, scope: expectedScope)
                             rebuildImportScheduler = scheduler
                             scheduler.start()
@@ -157,6 +159,7 @@ struct KernelLaneIssue: LocalizedError {
 
     func authenticatedTransportRecovered() async {
         await coordinator?.authenticatedTransportRecovered()
+        await kernelCoordinator?.wakeLanes()
     }
 
     func confirmedFileMove(from old: RemoteDriveItem, to new: RemoteDriveItem) async {

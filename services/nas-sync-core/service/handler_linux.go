@@ -86,11 +86,13 @@ type Handler struct {
 	Parents   map[string]Parent
 	Resolver  ParentResolver
 	// A client identity is bound to the SHA-256 of its DER certificate.
+	Readers               map[string]ReaderGrant
 	ClientCertificates    map[string]string
 	MaxBytes              int64
 	Slots                 chan struct{}
 	readAdmissionOnce     sync.Once
 	rangeOnce             sync.Once
+	previewRanges         chan struct{}
 	foregroundRanges      chan struct{}
 	foregroundSmallRanges chan struct{}
 	backgroundRanges      chan struct{}
@@ -106,13 +108,17 @@ type Handler struct {
 }
 
 func (h *Handler) authenticated(r *http.Request, client string) bool {
+	return matchesCertificate(r, h.ClientCertificates[client])
+}
+
+func matchesCertificate(r *http.Request, expected string) bool {
 	if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.PeerCertificates) == 0 {
 		return false
 	}
 	digest := sha256.Sum256(r.TLS.PeerCertificates[0].Raw)
-	expected, ok := h.ClientCertificates[client]
+
 	actual := hex.EncodeToString(digest[:])
-	return ok && len(expected) == len(actual) && subtle.ConstantTimeCompare([]byte(expected), []byte(actual)) == 1
+	return len(expected) == len(actual) && subtle.ConstantTimeCompare([]byte(expected), []byte(actual)) == 1
 }
 
 // capabilityList is the single place that decides what the service actually
@@ -139,7 +145,9 @@ func (h *Handler) capabilityList(ctx context.Context) []string {
 }
 
 func (h *Handler) health(w http.ResponseWriter, r *http.Request) {
-	if !h.authenticated(r, r.Header.Get("X-Bindrive-Client")) {
+	client := r.Header.Get("X-Bindrive-Client")
+	_, reader := h.reader(r, client)
+	if !reader && !h.authenticated(r, client) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}

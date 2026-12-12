@@ -31,9 +31,9 @@ final class NASOnboardingModel {
     private(set) var loadingSubfolders = false
     private(set) var subfolderLoadError: String?
     private var subfolderRequestID = UUID()
-    /// 外网访问（Tailscale 组网）——可选项，在保存连接时一并应用。
+    /// 外网访问（自建远程组网）——可选项，在保存连接时一并应用。
     var remoteAccessEnabled = false
-    var tailscaleTarget = ""
+    var tunnelTarget = ""
     private(set) var phase: Phase = .editing
     /// True when the card was opened from the gear button to change an
     /// existing configuration rather than for first-run setup.
@@ -137,8 +137,8 @@ final class NASOnboardingModel {
     /// 开启外网访问且已填地址时，地址须为 host:port 形态；留空表示稍后再填。
     var remoteAccessSectionIsValid: Bool {
         guard remoteAccessEnabled else { return true }
-        let trimmed = tailscaleTarget.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty || AppModel.normalizedTailscaleTarget(trimmed) != nil
+        let trimmed = tunnelTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty || AppModel.normalizedTunnelTarget(trimmed) != nil
     }
 
     func testConnection() {
@@ -204,7 +204,7 @@ final class NASOnboardingModel {
     private func verifyAndListShares(baseURL: URL, pin: String, otp: String? = nil) async {
         let configuration = SynologyNASConfiguration(
             localBaseURL: baseURL,
-            remoteBaseURL: isEditingExisting ? (try? BinDriveTailscaleRuntimeStore.load())?.remoteBaseURL : nil,
+            remoteBaseURL: isEditingExisting ? (try? BinDriveTunnelRuntimeStore.load())?.remoteBaseURL : nil,
             sharePath: "/",
             account: account,
             pinnedCertificateSHA256: pin,
@@ -295,7 +295,7 @@ final class NASOnboardingModel {
         let account = account
         let password = password
         let remoteAccessEnabled = remoteAccessEnabled
-        let tailscaleTarget = tailscaleTarget
+        let tunnelTarget = tunnelTarget
         Task { @MainActor in
             do {
                 let priorConfiguration = try SharedNASConfigurationStore.loadConfiguration()
@@ -315,7 +315,7 @@ final class NASOnboardingModel {
                     SyncPauseState.setConfigurationChanging(false)
                     throw error
                 }
-                onApplyRemoteAccess?(remoteAccessEnabled, tailscaleTarget)
+                onApplyRemoteAccess?(remoteAccessEnabled, tunnelTarget)
                 onSaved?()
             } catch {
                 phase = .failed("保存失败：\(error.localizedDescription)")

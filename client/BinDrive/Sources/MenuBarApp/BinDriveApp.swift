@@ -229,9 +229,6 @@ final class BinDriveAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             }
             #endif
             licenseModel.start()
-            #if !APP_STORE
-            UpdateCheckingModel.shared.startScheduledChecks()
-            #endif
             installDisplayObservers()
             scheduleStartupReadinessCheck()
         }
@@ -368,6 +365,7 @@ final class BinDriveAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         // Hidden SwiftUI trees still react to transfer telemetry. Release the
         // tree while closed and restore the selected tab on the next opening.
         popover.contentViewController = nil
+        model.setMenuPopoverOpen(false)
     }
 
     @objc
@@ -388,6 +386,7 @@ final class BinDriveAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
+        model.setMenuPopoverOpen(true)
     }
 
     private func configureStatusImage(for button: NSStatusBarButton, force: Bool = false) {

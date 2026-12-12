@@ -30,12 +30,22 @@ public struct KernelPublicationContext: Codable, Equatable, Sendable {
     public let receiptSHA256: String?
     public let md5: String?
     public let rebuildConflict: RebuildConflictContext?
-    public init(relativePath: String, byteCount: Int64, md5: String?, receiptSHA256: String? = nil, rebuildConflict: RebuildConflictContext? = nil) {
+    /// Local presentation key. The NAS mutation and its digest do not use it.
+    public private(set) var finderCreationRequestID: String?
+
+    public init(relativePath: String, byteCount: Int64, md5: String?, receiptSHA256: String? = nil, rebuildConflict: RebuildConflictContext? = nil, finderCreationRequestID: String? = nil) {
+        self.finderCreationRequestID = finderCreationRequestID
         self.relativePath = relativePath; self.byteCount = byteCount; self.receiptSHA256 = receiptSHA256; self.md5 = md5; self.rebuildConflict = rebuildConflict
     }
     public init(relativePath: String, observation: NASObjectObservation) {
         self.init(relativePath: relativePath, byteCount: observation.size, md5: observation.legacyMD5,
                   receiptSHA256: observation.usesSHA256Receipt ? observation.sha256 : nil)
+    }
+    func acceptsRetry(_ proposed: Self) -> Bool {
+        var normalized = proposed
+        // Old persisted operations have no presentation key. Keep their original context.
+        if finderCreationRequestID == nil { normalized.finderCreationRequestID = nil }
+        return self == normalized
     }
     func validate(for operation: KernelOperation) throws {
         let parts = relativePath.split(separator: "/", omittingEmptySubsequences: false)

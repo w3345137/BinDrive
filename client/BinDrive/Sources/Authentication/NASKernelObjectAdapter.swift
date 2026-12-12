@@ -127,7 +127,8 @@ public enum NASKernelObjectAdapter {
         }
         let isLocalFileCreation = request.action == "create-file" && rebuildHidden == nil
         let projected = try await catalog.applyKernelObject(state, expectedRevision: operation.expectedRemoteRevision, deletedIDs: deletedIDs,
-            deletionBaselines: baselines, permit: permit, rebuildHidden: rebuildHidden, isLocalFileCreation: isLocalFileCreation)
+            deletionBaselines: baselines, permit: permit, rebuildHidden: rebuildHidden, isLocalFileCreation: isLocalFileCreation,
+            finderCreationRequestID: publication.context.finderCreationRequestID)
         // Rebuild policy must be restored before the durable outbox is acked.
         // A crash in between replays the same projection and restoration.
         let item = try await beforeAcknowledge?(projected) ?? projected

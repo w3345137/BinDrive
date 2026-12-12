@@ -385,19 +385,19 @@ extension MetadataStore {
 
     /// Retry state never changes the request token. A newer user request ignores
     /// old backoff and cannot be deleted by an older in-flight completion.
-    public func deferAvailabilityAction(itemID: String, kind: String, token: Double, failed: Bool) throws {
+    public func deferAvailabilityAction(itemID: String, kind: String, token: Double, failed: Bool, idleDelay: Int32 = 2) throws {
         guard kind == "keep" || kind == "release" else { return }
         let query = try prepare("""
             INSERT INTO availability_action_retry(kind,remote_id,token,last_attempt,next_attempt,attempts)
             VALUES(?,?,?,strftime('%s','now'),strftime('%s','now')+?,?)
             ON CONFLICT(kind,remote_id) DO UPDATE SET token=excluded.token,last_attempt=excluded.last_attempt,
                 attempts=CASE WHEN token=excluded.token THEN MIN(6,attempts+excluded.attempts) ELSE excluded.attempts END,
-                next_attempt=excluded.last_attempt+CASE WHEN excluded.attempts=0 THEN 2
+                next_attempt=excluded.last_attempt+CASE WHEN excluded.attempts=0 THEN (excluded.next_attempt-excluded.last_attempt)
                     ELSE MIN(900,30*(1 << CASE WHEN token=excluded.token THEN MIN(attempts,5) ELSE 0 END)) END
             """)
         defer { sqlite3_finalize(query) }
         bind(kind, to: 1, in: query); bind(itemID, to: 2, in: query); sqlite3_bind_double(query, 3, token)
-        sqlite3_bind_int(query, 4, failed ? 30 : 2); sqlite3_bind_int(query, 5, failed ? 1 : 0)
+        sqlite3_bind_int(query, 4, failed ? 30 : max(2, idleDelay)); sqlite3_bind_int(query, 5, failed ? 1 : 0)
         try stepDone(query)
     }
 
@@ -434,16 +434,17 @@ extension MetadataStore {
                 try execute("ROLLBACK"); return false
             }
             let query = try prepare("""
-                WITH RECURSIVE subtree(id,is_folder,availability_policy) AS (
-                    SELECT id,is_folder,availability_policy FROM remote_items WHERE id=?
+                WITH RECURSIVE subtree(id,is_folder,availability_policy,name) AS (
+                    SELECT id,is_folder,availability_policy,name FROM remote_items WHERE id=?
                     UNION ALL
-                    SELECT child.id,child.is_folder,child.availability_policy
+                    SELECT child.id,child.is_folder,child.availability_policy,child.name
                     FROM remote_items child JOIN subtree parent ON child.parent_id=parent.id
                 )
                 SELECT 1 FROM subtree item
                 LEFT JOIN local_materialized_items local ON local.remote_id=item.id AND local.is_folder=0
                 LEFT JOIN directory_discovery_queue discovery ON discovery.remote_id=item.id
-                WHERE (item.is_folder=0 AND item.availability_policy='keep_downloaded' AND local.remote_id IS NULL)
+                WHERE (item.is_folder=0 AND item.availability_policy='keep_downloaded' AND local.remote_id IS NULL
+                       AND \(NASUploadPolicy.syncableFileSQL("item.name")))
                    OR (item.is_folder=1 AND discovery.status IS NOT NULL AND discovery.status<>'completed')
                 LIMIT 1
                 """)
@@ -467,7 +468,7 @@ extension MetadataStore {
         do {
             guard try availabilityActionToken(itemID: itemID, kind: "release") == token else { throw CancellationError() }
             if try metadataValue(snapshotKey) == stamp { try execute("COMMIT"); return }
-            let scope = try item(id: itemID)
+            guard let scope = try item(id: itemID) else { try execute("COMMIT"); return }
             // A pre-upload intent has no scope yet and must be retried after publication.
             // Carry existing protection and retry rows across a legacy queue conversion.
             let clear = try prepare("DELETE FROM release_work_items WHERE action_id=? AND (token!=? OR state NOT IN (1,3))")
@@ -476,36 +477,34 @@ extension MetadataStore {
             let action = try prepare("INSERT OR REPLACE INTO release_work_actions(action_id,token) VALUES(?,?)")
             defer { sqlite3_finalize(action) }
             bind(itemID, to: 1, in: action); sqlite3_bind_double(action, 2, token); try stepDone(action)
-            if let scope {
-                // Enumerate resident IDs, never recursively expand a cloud directory.
-                // A single explicit file can be requested before its residency event arrives.
-                let candidates = scope.isFolder ? """
-                    SELECT item.id FROM local_materialized_items local CROSS JOIN remote_items item
-                    ON item.id=local.remote_id
-                    WHERE local.is_folder=0 AND item.is_folder=0 AND item.availability_policy='cloud_only'
-                      AND (?='' OR instr(item.relative_path,? || '/')=1)
-                    """ : """
-                    SELECT id FROM remote_items WHERE id=? AND is_folder=0 AND availability_policy='cloud_only'
-                    """
-                let seed = try prepare("""
-                    WITH candidates(id) AS (\(candidates))
-                    INSERT OR IGNORE INTO release_work_items(action_id,token,item_id,is_folder,depth,state,retry_at)
-                    SELECT ?,?,c.id,0,0,
-                           CASE WHEN done.item_id IS NULL THEN 0 WHEN done.last_error IS NULL THEN 2
-                                WHEN done.retry_at IS NULL THEN 3 ELSE 1 END,done.retry_at
-                    FROM candidates c LEFT JOIN availability_action_progress done
-                    ON done.action_id=? AND done.token=? AND done.item_id=c.id
-                    """)
-                defer { sqlite3_finalize(seed) }
-                let offset: Int32 = scope.isFolder ? 2 : 1
-                if scope.isFolder {
-                    bind(scope.relativePath, to: 1, in: seed); bind(scope.relativePath, to: 2, in: seed)
-                } else { bind(itemID, to: 1, in: seed) }
-                bind(itemID, to: offset+1, in: seed); sqlite3_bind_double(seed, offset+2, token)
-                bind(itemID, to: offset+3, in: seed); sqlite3_bind_double(seed, offset+4, token)
-                try stepDone(seed)
-                try setMetadata(snapshotKey, value: stamp)
-            }
+            // Enumerate resident IDs, never recursively expand a cloud directory.
+            // A single explicit file can be requested before its residency event arrives.
+            let candidates = scope.isFolder ? """
+                SELECT item.id FROM local_materialized_items local CROSS JOIN remote_items item
+                ON item.id=local.remote_id
+                WHERE local.is_folder=0 AND item.is_folder=0 AND item.availability_policy='cloud_only'
+                  AND (?='' OR instr(item.relative_path,? || '/')=1)
+                """ : """
+                SELECT id FROM remote_items WHERE id=? AND is_folder=0 AND availability_policy='cloud_only'
+                """
+            let seed = try prepare("""
+                WITH candidates(id) AS (\(candidates))
+                INSERT OR IGNORE INTO release_work_items(action_id,token,item_id,is_folder,depth,state,retry_at)
+                SELECT ?,?,c.id,0,0,
+                       CASE WHEN done.item_id IS NULL THEN 0 WHEN done.last_error IS NULL THEN 2
+                            WHEN done.retry_at IS NULL THEN 3 ELSE 1 END,done.retry_at
+                FROM candidates c LEFT JOIN availability_action_progress done
+                ON done.action_id=? AND done.token=? AND done.item_id=c.id
+                """)
+            defer { sqlite3_finalize(seed) }
+            let offset: Int32 = scope.isFolder ? 2 : 1
+            if scope.isFolder {
+                bind(scope.relativePath, to: 1, in: seed); bind(scope.relativePath, to: 2, in: seed)
+            } else { bind(itemID, to: 1, in: seed) }
+            bind(itemID, to: offset+1, in: seed); sqlite3_bind_double(seed, offset+2, token)
+            bind(itemID, to: offset+3, in: seed); sqlite3_bind_double(seed, offset+4, token)
+            try stepDone(seed)
+            try setMetadata(snapshotKey, value: stamp)
             let counts = try prepare("""
                 UPDATE release_work_actions SET
                     total=(SELECT COUNT(*) FROM release_work_items WHERE action_id=?),
@@ -868,10 +867,10 @@ extension MetadataStore {
 
     public func releaseSpaceIsComplete(itemID: String, token: Double) throws -> Bool {
         guard try availabilityActionToken(itemID: itemID, kind: "release") == token else { return false }
-        // A queued-before-upload intent has no item yet. An empty work queue
-        // must not be mistaken for a completed release.
-        guard try item(id: itemID) != nil else { return false }
         try prepareReleaseQueue(itemID: itemID, token: token)
+        // Only a snapshot seeded from a real scope may finish. Its work survives
+        // deletion of the catalog row, unlike an intent waiting for first upload.
+        guard try metadataValue("release-resident-snapshot:" + itemID) == String(token) else { return false }
         guard let progress = try releaseProgress(actionID: itemID) else { return false }
         return progress.completed + progress.failed == progress.total
     }
@@ -953,9 +952,34 @@ extension MetadataStore {
         try finishReleaseSpaceAction(itemID: itemID, token: token, failureCount: 0)
     }
 
-    public func finishReleaseSpaceAction(itemID: String, token: Double, failureCount: Int) throws {
+    @discardableResult
+    public func finishReleaseSpaceAction(itemID: String, token: Double, failureCount: Int, onlyIfDeleted: Bool = false) throws -> Bool {
         try execute("BEGIN IMMEDIATE")
         do {
+            if onlyIfDeleted {
+                let work = try prepare("SELECT 1 FROM release_work_items WHERE action_id=? AND token=? LIMIT 1")
+                defer { sqlite3_finalize(work) }
+                bind(itemID, to: 1, in: work)
+                sqlite3_bind_double(work, 2, token)
+                guard try availabilityActionToken(itemID: itemID, kind: "release") == token,
+                      try item(id: itemID) == nil, try hasCommittedDeletion(itemID: itemID),
+                      sqlite3_step(work) == SQLITE_DONE else {
+                    try execute("COMMIT")
+                    return false
+                }
+                if let deleted = try kernelObject(itemID: itemID) {
+                    let activity = try prepare("""
+                        INSERT OR IGNORE INTO namespace_activity_history(id,kind,relative_path,status,started_at,updated_at,owner_pid)
+                        VALUES(?, 'release_space', ?, 'active', ?, ?, 0)
+                        """)
+                    defer { sqlite3_finalize(activity) }
+                    bind("release:" + itemID, to: 1, in: activity)
+                    bind(deleted.item.relativePath, to: 2, in: activity)
+                    sqlite3_bind_double(activity, 3, token)
+                    sqlite3_bind_double(activity, 4, token)
+                    try stepDone(activity)
+                }
+            }
             let legacyActivity = try prepare("""
                 INSERT OR IGNORE INTO namespace_activity_history(
                     id, kind, relative_path, previous_path, status,
@@ -991,6 +1015,11 @@ extension MetadataStore {
                 try stepDone(activity)
                 sqlite3_finalize(activity)
                 if failureCount == 0 {
+                    let checkpoints = try prepare("DELETE FROM availability_action_progress WHERE action_id=? AND token=? AND last_error IS NULL")
+                    defer { sqlite3_finalize(checkpoints) }
+                    bind(itemID, to: 1, in: checkpoints)
+                    sqlite3_bind_double(checkpoints, 2, token)
+                    try stepDone(checkpoints)
                     let clearIssues = try prepare("DELETE FROM release_issues WHERE action_id = ?")
                     bind(itemID, to: 1, in: clearIssues)
                     try stepDone(clearIssues)
@@ -998,6 +1027,7 @@ extension MetadataStore {
                 }
             }
             try execute("COMMIT")
+            return true
         } catch {
             try? execute("ROLLBACK")
             throw error
@@ -1657,7 +1687,7 @@ extension MetadataStore {
               FROM remote_items item
               JOIN subtree ON subtree.id = item.id
              WHERE item.is_folder = 0 AND item.is_root = 0
-               AND item.availability_policy = 'keep_downloaded'
+               AND item.availability_policy = 'keep_downloaded' AND \(NASUploadPolicy.syncableFileSQL("item.name"))
             ON CONFLICT(remote_id) DO UPDATE SET
                 relative_path=excluded.relative_path,
                 expected_size=excluded.expected_size,
@@ -2182,7 +2212,7 @@ extension MetadataStore {
                    COALESCE(SUM(CASE WHEN status = 'completed' THEN downloaded_bytes ELSE 0 END), 0),
                    COALESCE(SUM(CASE WHEN status IN ('requested', 'downloading', 'completed')
                                      THEN MIN(downloaded_bytes, expected_size) ELSE 0 END), 0)
-              FROM hydration_queue
+              FROM hydration_queue WHERE \(NASUploadPolicy.syncableFileSQL("relative_path"))
             """
         )
         defer { sqlite3_finalize(statement) }
@@ -2230,7 +2260,7 @@ extension MetadataStore {
                 INSERT INTO temp.pending_retained_cache
                 SELECT item.relative_path,max(0,max(item.size)) FROM remote_items item
                 LEFT JOIN local_materialized_items local ON local.remote_id=item.id AND local.is_folder=0
-                WHERE item.availability_policy='keep_downloaded' AND item.is_folder=0 AND local.remote_id IS NULL
+                WHERE item.availability_policy='keep_downloaded' AND item.is_folder=0 AND local.remote_id IS NULL AND \(NASUploadPolicy.syncableFileSQL("item.name"))
                 GROUP BY item.relative_path COLLATE NOCASE
                 """)
             pendingRetainedCacheRevision = retainedRevision
@@ -2244,7 +2274,7 @@ extension MetadataStore {
                     CASE WHEN current.status='failed' THEN max(0,current.total_bytes)
                          ELSE max(0,max(0,current.total_bytes)-max(0,current.transferred_bytes)) END AS remaining_bytes
                 FROM transfer_current current INDEXED BY transfer_current_status
-                WHERE current.status IN ('active','failed')
+                WHERE current.status IN ('active','failed') AND (current.direction != 'download' OR \(NASUploadPolicy.syncableFileSQL("current.relative_path")))
                   AND NOT (current.status='failed' AND (
                         coalesce(current.error_message,'') LIKE '%CancellationError%'
                      OR coalesce(current.error_message,'') LIKE '%-999%'
@@ -2268,7 +2298,7 @@ extension MetadataStore {
             ), unfinished AS (
                 SELECT direction,relative_path,status,CASE WHEN status='failed' THEN max(0,total_bytes)
                     ELSE max(0,max(0,total_bytes)-max(0,transferred_bytes)) END AS remaining_bytes
-                FROM ranked WHERE rank=1 AND status IN ('active','failed')
+                FROM ranked WHERE rank=1 AND status IN ('active','failed') AND (direction != 'download' OR \(NASUploadPolicy.syncableFileSQL("relative_path")))
                   AND NOT (status='failed' AND (
                         coalesce(error_message,'') LIKE '%CancellationError%'
                      OR coalesce(error_message,'') LIKE '%-999%'
@@ -2313,7 +2343,7 @@ extension MetadataStore {
                    COALESCE(SUM(CASE WHEN local.remote_id IS NOT NULL THEN item.size ELSE 0 END), 0)
             FROM remote_items item INDEXED BY remote_items_pinned_summary
             LEFT JOIN local_materialized_items local INDEXED BY local_materialized_kind ON local.remote_id = item.id AND local.is_folder = 0
-            WHERE item.availability_policy = 'keep_downloaded' AND item.is_folder = 0
+            WHERE item.availability_policy = 'keep_downloaded' AND item.is_folder = 0 AND \(NASUploadPolicy.syncableFileSQL("item.name"))
             """)
         defer { sqlite3_finalize(statement) }
         guard sqlite3_step(statement) == SQLITE_ROW else { throw sqliteError() }
@@ -2920,7 +2950,7 @@ extension MetadataStore {
         try recordVerifiedLocalPresence(identifiers, present: false, now: now)
     }
 
-    func recordVerifiedLocalPresence(_ identifiers: [String], present: Bool, now: Date) throws -> [String] {
+    func recordVerifiedLocalPresence(_ identifiers: [String], present: Bool, now: Date, notifyFiles: Bool = true) throws -> [String] {
         guard !identifiers.isEmpty else { return [] }
         try execute("SAVEPOINT local_presence")
         do {
@@ -2966,6 +2996,10 @@ extension MetadataStore {
                     parent = try item(id: current)?.parentID
                 }
             }
+            // During a native pin download the system itself is applying the
+            // file. Re-enumerate its parents for aggregate badges without
+            // presenting that same local materialization as another NAS edit.
+            if !notifyFiles { changed.subtract(inserted) }
             if !changed.isEmpty {
                 try appendRemoteChanges(changed.compactMap { try item(id: $0) })
             }
@@ -3006,17 +3040,17 @@ extension MetadataStore {
               CROSS JOIN remote_items item ON item.id = requested.id
              WHERE item.is_folder = 0
                 OR NOT EXISTS (
-                    WITH RECURSIVE descendants(id, is_folder) AS (
-                        SELECT child.id, child.is_folder
+                    WITH RECURSIVE descendants(id, is_folder, name) AS (
+                        SELECT child.id, child.is_folder, child.name
                           FROM remote_items child WHERE child.parent_id = item.id
                         UNION ALL
-                        SELECT child.id, child.is_folder
+                        SELECT child.id, child.is_folder, child.name
                           FROM remote_items child
                           JOIN descendants parent ON child.parent_id = parent.id
                          WHERE parent.is_folder = 1
                     )
                     SELECT 1 FROM descendants descendant
-                     WHERE descendant.is_folder = 0
+                     WHERE descendant.is_folder = 0 AND \(NASUploadPolicy.syncableFileSQL("descendant.name"))
                        AND NOT EXISTS (
                            SELECT 1 FROM local_materialized_items local_file
                             WHERE local_file.remote_id = descendant.id
@@ -3059,7 +3093,7 @@ extension MetadataStore {
                 SELECT item.id, item.relative_path, item.size, item.etag, item.ctag
                   FROM \(source)
                   LEFT JOIN hydration_queue queue ON queue.remote_id = item.id
-                 WHERE item.availability_policy = 'keep_downloaded' AND item.is_folder = 0
+                 WHERE item.availability_policy = 'keep_downloaded' AND item.is_folder = 0 AND \(NASUploadPolicy.syncableFileSQL("item.name"))
                    AND NOT EXISTS (SELECT 1 FROM rebuild_imports held
                        WHERE held.item_id = item.id AND held.claimed = 0)
                    AND (queue.status = 'failed' OR NOT EXISTS (
@@ -3102,7 +3136,7 @@ extension MetadataStore {
             return rows
         }
         func availableSlots() throws -> Int {
-            let active = try prepare("SELECT COUNT(*) FROM hydration_queue WHERE (status='requested' AND COALESCE(last_attempt_at, 0) > ? - 900) OR (status='downloading' AND COALESCE(last_attempt_at, 0) > ? - 900)")
+            let active = try prepare("SELECT COUNT(*) FROM hydration_queue WHERE \(NASUploadPolicy.syncableFileSQL("relative_path")) AND ((status='requested' AND COALESCE(last_attempt_at, 0) > ? - 900) OR (status='downloading' AND COALESCE(last_attempt_at, 0) > ? - 900))")
             defer { sqlite3_finalize(active) }
             sqlite3_bind_double(active, 1, now.timeIntervalSince1970)
             sqlite3_bind_double(active, 2, now.timeIntervalSince1970)
@@ -3155,13 +3189,13 @@ extension MetadataStore {
                 """
                 SELECT remote_id, relative_path, expected_size, expected_etag, expected_ctag
                  FROM hydration_queue
-                 WHERE status = 'queued'
+                 WHERE \(NASUploadPolicy.syncableFileSQL("relative_path")) AND (status = 'queued'
                     OR (status = 'failed'
                         AND COALESCE(last_attempt_at, 0) <= ? -
                             CASE
                                 WHEN attempt_count >= 3 THEN 120
                                 ELSE 15 * (1 << attempt_count)
-                            END)
+                            END))
                  ORDER BY expected_size ASC, relative_path COLLATE NOCASE
                  LIMIT ?
                 """
@@ -3234,7 +3268,7 @@ extension MetadataStore {
             SELECT queue.remote_id, queue.relative_path, queue.expected_size, queue.expected_etag, queue.expected_ctag
               FROM hydration_queue queue
               JOIN subtree ON subtree.id = queue.remote_id
-             WHERE queue.status = 'queued'
+             WHERE queue.status = 'queued' AND \(NASUploadPolicy.syncableFileSQL("queue.relative_path"))
              ORDER BY COALESCE(queue.last_attempt_at, 0), queue.relative_path COLLATE NOCASE
              LIMIT ?
             """
@@ -3305,7 +3339,7 @@ extension MetadataStore {
             """
             SELECT remote_id, relative_path, expected_size, downloaded_bytes, status, attempt_id, expected_etag, expected_ctag
              FROM hydration_queue
-             WHERE status IN ('requested', 'downloading')
+             WHERE status IN ('requested', 'downloading') AND \(NASUploadPolicy.syncableFileSQL("relative_path"))
              ORDER BY CASE status WHEN 'downloading' THEN 0 ELSE 1 END,
                       CASE WHEN status = 'downloading' THEN last_attempt_at END DESC,
                       CASE WHEN status = 'requested' THEN last_attempt_at END,
@@ -3447,7 +3481,7 @@ extension MetadataStore {
                     try execute("ROLLBACK"); return false
                 }
             }
-            _ = try recordVerifiedLocalPresence([attempt.remoteID], present: true, now: now)
+            _ = try recordVerifiedLocalPresence([attempt.remoteID], present: true, now: now, notifyFiles: false)
             try execute("COMMIT")
             return true
         } catch { try? execute("ROLLBACK"); throw error }

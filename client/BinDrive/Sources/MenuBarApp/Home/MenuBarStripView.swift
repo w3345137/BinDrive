@@ -78,12 +78,30 @@ struct MenuBarStripView: View {
                     .padding(.horizontal, 2)
             }
 
-            if let health = model.layoutHealth, !health.policySatisfied {
-                let pending = health.misplacedVisibleIDs.count + health.exposedHiddenIDs.count
-                if pending > 0 {
+            if let health = model.layoutHealth,
+               !health.policySatisfied || model.hasVisibleOrderMismatch {
+                let failedNames = model.autoRecoveryFailedIconNames
+                if model.updatingIconID != nil {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.triangle.2.circlepath")
-                        Text("正在核对 \(pending) 个图标的位置…")
+                        Text("正在自动对齐菜单栏位置…")
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 2)
+                } else if !failedNames.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                        let names = failedNames.prefix(2).joined(separator: "、")
+                        Text("\(names) 自动归位未成功")
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        Button("重试") {
+                            model.arrangeMisplacedIcons()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
                     }
                     .font(.caption2)
                     .foregroundStyle(.orange)

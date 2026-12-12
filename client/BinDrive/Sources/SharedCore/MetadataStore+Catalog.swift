@@ -1095,6 +1095,7 @@ extension MetadataStore {
                 bind(creationRequestID, to: 1, in: receipt)
                 bind(effectiveItem.id, to: 2, in: receipt)
                 try stepDone(receipt)
+                try resolveFinderCreationFailure(requestID: creationRequestID)
             }
             if let pendingUploadID {
                 // Promotion is atomic with the remote index row: a crash can
@@ -2052,7 +2053,7 @@ extension MetadataStore {
                 SELECT id, relative_path, size, etag, ctag
                   FROM remote_items
                  WHERE is_folder = 0 AND is_root = 0
-                   AND availability_policy = 'keep_downloaded'
+                   AND availability_policy = 'keep_downloaded' AND \(NASUploadPolicy.syncableFileSQL("name"))
                 """
             )
             defer { sqlite3_finalize(select) }
@@ -2391,6 +2392,11 @@ extension MetadataStore {
         let result = try JSONDecoder().decode(KernelCatalogObject.self, from: Data(raw.utf8))
         try result.validate(); return result
     }
+    public func hasCommittedDeletion(itemID: String) throws -> Bool {
+        guard let state = try kernelObject(itemID: itemID), state.item.id == itemID,
+              state.item.isDeleted, state.operationID != nil, state.sequence > 0 else { return false }
+        return try state.owner == kernelCatalogOwner()
+    }
     func saveKernelObject(_ state: KernelCatalogObject) throws {
         try state.validate()
         try setMetadata("kernel-object:" + state.item.id, value: String(decoding: try JSONEncoder().encode(state), as: UTF8.self))
@@ -2544,12 +2550,15 @@ extension MetadataStore {
     public func applyKernelObject(_ state: KernelCatalogObject, expectedRevision: String?, deletedIDs: Set<String> = [],
                                   deletionBaselines: [(state: KernelCatalogObject, expected: RemoteDriveItem)] = [],
                                   permit: SyncWriterPermit, rebuildHidden: RebuildCatalogContext? = nil,
-                                  isLocalFileCreation: Bool = false,
+                                  isLocalFileCreation: Bool = false, finderCreationRequestID: String? = nil,
                                   autoReleaseUploadedInCloudOnlyFolders: Bool = LocalAvailabilityPreferences.autoReleaseUploadedInCloudOnlyFolders) throws -> RemoteDriveItem {
         guard permit.state.mode == .kernel, state.sequence > 0, !state.item.isRoot else { throw KernelCatalogError.invalidEvidence }
         try state.validate(); try execute("BEGIN IMMEDIATE")
         do {
             guard try kernelCatalogOwner() == state.owner else { throw KernelCatalogError.wrongOwner }
+            if let finderCreationRequestID {
+                try resolveFinderCreationFailure(requestID: finderCreationRequestID)
+            }
             if !deletionBaselines.isEmpty {
                 // Verified pre-delete heads and their tombstones become visible together.
                 // A failed subtree check rolls back every baseline installation.

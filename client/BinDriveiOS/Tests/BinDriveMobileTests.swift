@@ -119,7 +119,7 @@ final class ReviewDemoCodeTests: XCTestCase {
         XCTAssertTrue(ReviewDemoCode.matches(ReviewDemoCode.payload))
         XCTAssertEqual(ReviewDemoCode.payload, "bindrive://review-demo/v1")
         XCTAssertFalse(ReviewDemoCode.matches("bindrive://review-demo/v2"))
-        XCTAssertFalse(ReviewDemoCode.matches("https://github.com/w3345137/BinDrive"))
+        XCTAssertFalse(ReviewDemoCode.matches("https://github.com/w3345137/BinDrive/"))
         XCTAssertNil(MobilePairing.parse(ReviewDemoCode.payload))
         XCTAssertNil(PairingInvitation.parse(ReviewDemoCode.payload))
     }
@@ -143,6 +143,28 @@ final class OfflineFileTests: XCTestCase {
         remote.additional?.time = nil
         XCTAssertFalse(cached.matches(remote))
     }
+    func testOfflinePublicationRetainsOldBodyOnIndexFailure() throws {
+        let storage = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: storage) }
+        func entry(_ revision: String) throws -> OfflineFile {
+            let path = revision + "/a.pdf"
+            try FileManager.default.createDirectory(at: storage.appendingPathComponent(revision), withIntermediateDirectories: true)
+            try Data(revision.utf8).write(to: storage.appendingPathComponent(path))
+            return OfflineFile(id: "file", name: "a.pdf", remotePath: "/a.pdf", localPath: path, size: 3, savedAt: Date(), readerRevision: revision)
+        }
+        let old = try entry("old"), new = try entry("new")
+        let index = storage.appendingPathComponent("index.json")
+        try FileManager.default.createDirectory(at: index, withIntermediateDirectories: true)
+        try Data().write(to: index.appendingPathComponent("block"))
+        XCTAssertThrowsError(try new.publish(replacing: [old], storage: storage))
+        XCTAssertEqual(try Data(contentsOf: storage.appendingPathComponent(old.localPath)), Data("old".utf8))
+        try FileManager.default.removeItem(at: index)
+        _ = try new.publish(replacing: [old], storage: storage)
+        let saved = try JSONDecoder().decode([OfflineFile].self, from: Data(contentsOf: index))
+        XCTAssertEqual(saved.map(\.localPath), [new.localPath])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: storage.appendingPathComponent(old.localPath).path))
+    }
+
     func testIndexRoundtrip() throws {
         let files = [
             OfflineFile(id: "k1", name: "a.pdf", remotePath: "/share/a.pdf", localPath: "k1/a.pdf", size: 10, savedAt: Date(timeIntervalSince1970: 1000)),

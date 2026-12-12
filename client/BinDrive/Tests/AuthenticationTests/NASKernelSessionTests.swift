@@ -83,7 +83,7 @@ final class NASKernelSessionTests: XCTestCase {
             if await attempts.next() == 1 { throw KernelError.conflict }
         })], interval: .milliseconds(10), failed: { _ in }, recovered: { _ in },
            health: { lanes in
-               if lanes == ["dispatch"] { named.fulfill() }
+               if lanes["dispatch"] == "本地与远端版本冲突" { named.fulfill() }
                if lanes.isEmpty { cleared.fulfill() }
            })
         await fulfillment(of: [named, cleared], timeout: 3)
@@ -101,7 +101,7 @@ final class NASKernelSessionTests: XCTestCase {
             if await attempts.next() <= 5 { throw KernelError.notReady }
         })], interval: .milliseconds(10), failed: { _ in }, recovered: { _ in },
            health: { lanes in
-               if lanes.contains("discovery") { stillFailing.fulfill() }
+               if lanes["discovery"] != nil { stillFailing.fulfill() }
                if lanes.isEmpty { recovered.fulfill() }
            })
         await fulfillment(of: [stillFailing, recovered], timeout: 3)

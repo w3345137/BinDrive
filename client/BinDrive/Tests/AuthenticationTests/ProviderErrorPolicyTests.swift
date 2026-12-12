@@ -148,20 +148,20 @@ final class ProviderErrorPolicyTests: XCTestCase {
         XCTAssertThrowsError(try NASServiceDirectRoute.endpoint(host:"192.168.1.10",serverName:"192.168.1.11",port:9443))
         XCTAssertThrowsError(try NASServiceDirectRoute.endpoint(host:"192.168.1.10",serverName:"192.168.1.10",port:0))
     }
-    func testOldPairingWithoutTransportStillDecodesAsTailscale() throws {
+    func testOldPairingWithoutTransportStillDecodesAsTunnel() throws {
         let old:[String:Any] = ["schema":1,"scope":"scope","clientID":"client","serviceID":"service","host":"100.1.2.3",
             "serverName":"100.1.2.3","port":9443,"serverCertificate":"","clientCertificateSHA256":String(repeating:"a",count:64),"expiresAt":"2099-01-01T00:00:00Z"]
         let profile=try JSONDecoder().decode(NASServicePairingProfile.self,from:JSONSerialization.data(withJSONObject:old))
         XCTAssertNil(profile.transport)
     }
     func testRelayNotReadyRetriesButChangedTargetAndNonLoopbackStayRejected() throws {
-        func runtime(status: String, path: String, updated: Date = Date()) throws -> BinDriveTailscaleRuntime {
+        func runtime(status: String, path: String, updated: Date = Date()) throws -> BinDriveTunnelRuntime {
             let format = ISO8601DateFormatter()
             let fields: [String: Any] = ["schema": 4, "status": status, "target": "100.1.2.3:5001",
                 "updated_at": format.string(from: updated), "path_checked_at": format.string(from: Date()), "data_path": path]
-            return try JSONDecoder().decode(BinDriveTailscaleRuntime.self, from: JSONSerialization.data(withJSONObject: fields))
+            return try JSONDecoder().decode(BinDriveTunnelRuntime.self, from: JSONSerialization.data(withJSONObject: fields))
         }
-        func assertRetry(_ value: BinDriveTailscaleRuntime, file: StaticString = #filePath, line: UInt = #line) {
+        func assertRetry(_ value: BinDriveTunnelRuntime, file: StaticString = #filePath, line: UInt = #line) {
             XCTAssertThrowsError(try NASServiceRelayRoute.endpoint(runtime: value, pairedNASHost: "100.1.2.3", servicePort: 9443), file: file, line: line) {
                 XCTAssertEqual($0 as? NASServiceError, .retry, file: file, line: line)
             }
@@ -181,6 +181,8 @@ final class ProviderErrorPolicyTests: XCTestCase {
         XCTAssertThrowsError(try NASServiceRelayRoute.endpoint(runtime: ready, pairedNASHost: "100.1.2.3", servicePort: 9443)) {
             XCTAssertEqual($0 as? NASServiceError, .invalidConfiguration)
         }
+        XCTAssertTrue(NASServiceError.retry.localizedDescription.contains("NAS 链路短暂波动"))
+        XCTAssertFalse(NASServiceError.retry.localizedDescription.contains("错误7"))
     }
     func testUnavailableNativeIdentityRetriesButObservedMismatchRemainsConflict() throws {
         for status in ["identityUnassignedOrUnavailable", "identityOrGenerationChanged", "absent", "ancestorPlaceholder"] {

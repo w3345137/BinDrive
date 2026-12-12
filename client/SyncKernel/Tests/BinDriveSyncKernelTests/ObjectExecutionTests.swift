@@ -4,6 +4,36 @@ import Darwin
 @testable import BinDriveSyncKernel
 
 final class ObjectExecutionTests: XCTestCase, @unchecked Sendable {
+    func testOriginalDirectoryRequestReadsMovedAndDeletedHeadAfterRestart() async throws {
+        let (ledger, url) = try store()
+        let root = try await importItem(ledger, id: "root", path: "", parent: nil)
+        let request = "__fp/fs/fileID(123)"
+        let alias = "creation-request:" + request + ":directory"
+        let missing = try await ledger.publishedDirectoryCreation(requestID: request, objectID: "dir")
+        XCTAssertNil(missing)
+        let create = KernelOperation(id: "mkdir", objectID: "dir", generation: "creation-request:dir",
+            action: .createDirectory, parentID: "root", name: "A")
+        _ = try await ledger.admitObjectMutation(create, clientID: "mac", requestAlias: alias,
+            context: .init(relativePath: "A", byteCount: 0, md5: nil), expectedCurrentOperationID: nil)
+        do {
+            _ = try await ledger.publishedDirectoryCreation(requestID: request, objectID: "dir")
+            XCTFail("An admitted create without a receipt must remain pending")
+        } catch { XCTAssertEqual(error as? KernelError, .notReady) }
+        var head = try await commit(ledger, operationID: "mkdir", before: root.receipt.object)
+        var prior = "mkdir"
+        for action: ReconciliationAction in [.moveRemote, .deleteRemote] {
+            let op = KernelOperation(id: action.rawValue, objectID: "dir", generation: action.rawValue,
+                action: action, parentID: "root", name: "B", expectedRemoteRevision: head.revision)
+            _ = try await ledger.admitObjectMutation(op, clientID: "mac", requestAlias: op.id,
+                context: .init(relativePath: "B", byteCount: 0, md5: nil), expectedCurrentOperationID: prior)
+            head = try await commit(ledger, operationID: op.id, before: head)
+            let reopened = try SyncKernelStore(url: url, scopeID: "scope", domainID: "domain")
+            let answer = try await reopened.publishedDirectoryCreation(requestID: request, objectID: "dir")
+            XCTAssertEqual(answer, head)
+            prior = op.id
+        }
+    }
+
     func testRepeatedRenameWithSameContentKeepsDistinctDurableIntents() async throws {
         let (store, url) = try store()
         let root = try await importItem(store, id: "root", path: "", parent: nil)
@@ -1004,6 +1034,142 @@ final class ObjectExecutionTests: XCTestCase, @unchecked Sendable {
         _ = try await commit(reopened, operationID: move.id, before: updated)
         let superseded = try await reopened.permitsNativeModificationContinuation(nativeID: "file", baseToken: token)
         XCTAssertFalse(superseded)
+    }
+
+    func testNamespaceContinuationBridgesSplitMTimeAndMoveWithSameBaseToken() async throws {
+        let (store, url) = try store()
+        let root = try await importItem(store, id: "root", path: "", parent: nil)
+        let file = try await importItem(store, id: "file", path: "old.pptx", parent: root, file: true)
+        let payload = KernelNativePayload(id: "body", requestID: "file", captureID: "capture",
+            sha256: String(repeating: "c", count: 64), md5: String(repeating: "d", count: 32), byteCount: 7)
+        try await store.retainNativePayload(payload)
+        let token = Data(file.receipt.object.observation.sha256.utf8).base64EncodedString()
+
+        // Step 1: rename + content replace carrying stale baseToken.
+        let orig0Raw = try await store.objectVersion("file")
+        let orig0 = try XCTUnwrap(orig0Raw)
+        let contentKey = try KernelNativeChange.requestKey(nativeID: "file", baseToken: token, action: "modify",
+            parentID: "root", name: "new.pptx", sha256: payload.sha256)
+        let contentChange = KernelNativeChange(id: "edit-1", key: contentKey, baseToken: token, action: "modify",
+            generation: "g2", rootIdentity: "native-root", original: orig0, parentID: "root", name: "new.pptx",
+            relativePath: "new.pptx", payloadID: payload.id)
+        try await store.prepareNativeChange(contentChange)
+        let moveStep = KernelOperation(id: contentChange.moveID, objectID: "file", generation: "g2", action: .moveRemote,
+            parentID: "root", name: "new.pptx", expectedRemoteRevision: orig0.record.revision)
+        _ = try await store.admitObjectMutation(moveStep, clientID: "mac", requestAlias: "edit-1-move",
+            context: .init(relativePath: "new.pptx", byteCount: orig0.record.observation.size, md5: orig0.record.observation.md5),
+            expectedCurrentOperationID: orig0.operationID)
+        let moved1 = try await commit(store, operationID: moveStep.id, before: orig0.record)
+        let contentStep = KernelOperation(id: contentChange.contentID, objectID: "file", generation: "g2", action: .uploadChange,
+            parentID: "root", name: "new.pptx", expectedRemoteRevision: moved1.revision,
+            contentSHA256: payload.sha256, captureID: payload.captureID)
+        _ = try await store.admitObjectMutation(contentStep, clientID: "mac", requestAlias: "edit-1-contents",
+            payloadID: payload.id, context: .init(relativePath: "new.pptx", byteCount: 7, md5: payload.md5),
+            expectedCurrentOperationID: moveStep.id)
+        let replaced = try await commit(store, operationID: contentStep.id, before: moved1, physicalID: String(repeating: "e", count: 64))
+        try await store.completeNativeChange(contentChange)
+
+        // Step 2: split set-mtime follow-up carrying the exact same baseToken.
+        let orig1Raw = try await store.objectVersion("file")
+        let orig1 = try XCTUnwrap(orig1Raw)
+        let mtimeNS: Int64 = 1_796_800_281_417_051_000
+        let mtimeKey = try KernelNativeChange.requestKey(nativeID: "file", baseToken: token, action: "modify",
+            parentID: "root", name: "new.pptx", sha256: nil, requestedMTimeNS: mtimeNS, predecessorOperationID: orig1.operationID)
+        let mtimeChange = KernelNativeChange(id: "mtime-1", key: mtimeKey, baseToken: token, action: "modify",
+            generation: "g2", rootIdentity: "native-root", original: orig1, parentID: "root", name: "new.pptx",
+            relativePath: "new.pptx", payloadID: nil, requestedMTimeNS: mtimeNS, predecessorOperationID: orig1.operationID)
+        try await store.prepareNativeChange(mtimeChange)
+        let mtimeOp = KernelOperation(id: mtimeChange.timestampID, objectID: "file", generation: "g2", action: .setRemoteMTime,
+            parentID: "root", name: "new.pptx", expectedRemoteRevision: replaced.revision, requestedMTimeNS: mtimeNS)
+        _ = try await store.admitObjectMutation(mtimeOp, clientID: "mac", requestAlias: "mtime-1",
+            context: .init(relativePath: "new.pptx", byteCount: 7, md5: payload.md5), expectedCurrentOperationID: contentStep.id)
+        let timed = try await commit(store, operationID: mtimeOp.id, before: replaced)
+        // Incomplete mtime must still block continuation.
+        let whileIncomplete = try await store.permitsNativeModificationContinuation(nativeID: "file", baseToken: token)
+        XCTAssertFalse(whileIncomplete)
+        try await store.completeNativeChange(mtimeChange)
+
+        let reopened = try SyncKernelStore(url: url, scopeID: "scope", domainID: "domain")
+        let afterMTime = try await reopened.permitsNativeModificationContinuation(nativeID: "file", baseToken: token)
+        let wrongToken = try await reopened.permitsNativeModificationContinuation(nativeID: "file", baseToken: "unrelated")
+        XCTAssertTrue(afterMTime)
+        XCTAssertFalse(wrongToken)
+
+        // Step 3: namespace-only rename with the same baseToken also preserves the chain.
+        let orig2Raw = try await reopened.objectVersion("file")
+        let orig2 = try XCTUnwrap(orig2Raw)
+        let renameKey = try KernelNativeChange.requestKey(nativeID: "file", baseToken: token, action: "modify",
+            parentID: "root", name: "final.pptx", sha256: nil, predecessorOperationID: orig2.operationID)
+        let renameChange = KernelNativeChange(id: "move-2", key: renameKey, baseToken: token, action: "modify",
+            generation: "g3", rootIdentity: "native-root", original: orig2, parentID: "root", name: "final.pptx",
+            relativePath: "final.pptx", payloadID: nil, predecessorOperationID: orig2.operationID)
+        try await reopened.prepareNativeChange(renameChange)
+        let renameOp = KernelOperation(id: renameChange.moveID, objectID: "file", generation: "g3", action: .moveRemote,
+            parentID: "root", name: "final.pptx", expectedRemoteRevision: timed.revision)
+        _ = try await reopened.admitObjectMutation(renameOp, clientID: "mac", requestAlias: "move-2",
+            context: .init(relativePath: "final.pptx", byteCount: 7, md5: payload.md5), expectedCurrentOperationID: mtimeOp.id)
+        let moved2 = try await commit(reopened, operationID: renameOp.id, before: timed)
+        try await reopened.completeNativeChange(renameChange)
+        let afterMove = try await reopened.permitsNativeModificationContinuation(nativeID: "file", baseToken: token)
+        XCTAssertTrue(afterMove)
+
+        // Step 4: once Finder advances to the newer baseToken, the older baseToken is rejected.
+        let newerToken = Data(payload.sha256.utf8).base64EncodedString()
+        let orig3Raw = try await reopened.objectVersion("file")
+        let orig3 = try XCTUnwrap(orig3Raw)
+        let mtime2NS = mtimeNS + 1_000_000
+        let mtime2Key = try KernelNativeChange.requestKey(nativeID: "file", baseToken: newerToken, action: "modify",
+            parentID: "root", name: "final.pptx", sha256: nil, requestedMTimeNS: mtime2NS, predecessorOperationID: orig3.operationID)
+        let mtime2Change = KernelNativeChange(id: "mtime-2", key: mtime2Key, baseToken: newerToken, action: "modify",
+            generation: "g4", rootIdentity: "native-root", original: orig3, parentID: "root", name: "final.pptx",
+            relativePath: "final.pptx", payloadID: nil, requestedMTimeNS: mtime2NS, predecessorOperationID: orig3.operationID)
+        try await reopened.prepareNativeChange(mtime2Change)
+        let mtime2Op = KernelOperation(id: mtime2Change.timestampID, objectID: "file", generation: "g4", action: .setRemoteMTime,
+            parentID: "root", name: "final.pptx", expectedRemoteRevision: moved2.revision, requestedMTimeNS: mtime2NS)
+        _ = try await reopened.admitObjectMutation(mtime2Op, clientID: "mac", requestAlias: "mtime-2",
+            context: .init(relativePath: "final.pptx", byteCount: 7, md5: payload.md5), expectedCurrentOperationID: renameOp.id)
+        _ = try await commit(reopened, operationID: mtime2Op.id, before: moved2)
+        try await reopened.completeNativeChange(mtime2Change)
+        let staleAfterAdvance = try await reopened.permitsNativeModificationContinuation(nativeID: "file", baseToken: token)
+        XCTAssertFalse(staleAfterAdvance)
+    }
+
+    func testFastNASObjectWireMatchesJSONEncoderByteForByte() throws {
+        func legacyEncode<T: Encodable>(_ value: T) throws -> Data {
+            let encoder = JSONEncoder(); encoder.outputFormatting = [.withoutEscapingSlashes]
+            let string = String(decoding: try encoder.encode(value), as: UTF8.self)
+                .replacingOccurrences(of: "<", with: "\\u003c").replacingOccurrences(of: ">", with: "\\u003e").replacingOccurrences(of: "&", with: "\\u0026")
+                .replacingOccurrences(of: "\u{2028}", with: "\\u2028").replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+            return Data(string.utf8)
+        }
+        var samples: [String] = [
+            "", "plain/path/file.pptx", "quote\"backslash\\slash/", "html<tag>&value>",
+            "line\u{2028}para\u{2029}end", "示例/（年度）测试/项目资料.pptx",
+            "emoji-🚀-tab\t-nl\n-cr\r-bs\u{08}-ff\u{0c}", "\u{2027}\u{2028}\u{2029}\u{202A}"
+        ]
+        for scalar in 0..<32 {
+            samples.append("ctrl-" + String(UnicodeScalar(scalar)!) + "-tail")
+        }
+        for sample in samples {
+            XCTAssertEqual(try NASObjectWire.value(sample), try legacyEncode(sample), "mismatch for \(sample.debugDescription)")
+        }
+        for n: Int64 in [Int64.min, -1, 0, 1, 1_796_800_281_417_051_000, Int64.max] {
+            XCTAssertEqual(try NASObjectWire.value(n), try legacyEncode(n))
+        }
+        for u: UInt64 in [0, 1, 154556397, UInt64.max] {
+            XCTAssertEqual(try NASObjectWire.value(u), try legacyEncode(u))
+        }
+        XCTAssertEqual(try NASObjectWire.value(true), try legacyEncode(true))
+        XCTAssertEqual(try NASObjectWire.value(false), try legacyEncode(false))
+        let joined = try NASObjectWire.join([
+            ("path", try NASObjectWire.value("a/b<c>&d.txt")),
+            ("size", try NASObjectWire.value(Int64(1356199))),
+            ("inode", try NASObjectWire.value(UInt64(154556397)))
+        ])
+        XCTAssertEqual(
+            String(decoding: joined, as: UTF8.self),
+            #"{"path":"a/b\u003cc\u003e\u0026d.txt","size":1356199,"inode":154556397}"#
+        )
     }
     func testOnlineCloudBaselineAllowsUnrelatedWorkAndRechecksTargetBeforeReceipt() async throws {
         let (store, url) = try store()

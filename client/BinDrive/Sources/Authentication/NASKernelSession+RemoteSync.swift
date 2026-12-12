@@ -294,7 +294,8 @@ extension NASKernelSession {
 
 
 
-    func fetchRemoteChanges() async throws {
+    @discardableResult
+    func fetchRemoteChanges() async throws -> Bool {
         let cursor = try await ledger.remoteCursor(clientID: profile.clientID)
         let page: NASObjectChangePage
         do {
@@ -313,6 +314,7 @@ extension NASKernelSession {
             Self.baselineLog.error("remote ingress refused cursor=\(cursor) after=\(page.after) next=\(page.next) events=\(page.events.count) domain=\(failure.domain, privacy: .public) code=\(failure.code)")
             throw error
         }
+        return !page.events.isEmpty || page.next != cursor
     }
 
 
@@ -327,50 +329,62 @@ extension NASKernelSession {
         _ = try await keepHeldDirectory(operationID: pending.id, root: root)
     }
 
-    func drainRemote(root: URL, committed: @Sendable (RemoteDriveItem) -> Void) async throws {
+    @discardableResult
+    func drainRemote(root: URL, committed: @Sendable (RemoteDriveItem) -> Void) async throws -> Bool {
         try Task.checkCancellation(); guard mayRun() else { throw CancellationError() }
-        try await fetchRemoteChanges()
+        var didWork = try await fetchRemoteChanges()
         var failure: Error?
-        // Metadata manifests are a cheap change hint. Full observation/hash is
-        // requested only for changed metadata, identity enrichment, or a move
-        // candidate. A dev/inode match only chooses a candidate; the NAS refresh
-        // still requires its durable physical identity before accepting a move.
-        let candidates = try await ledger.remoteObservationCandidates(clientID: profile.clientID, afterID: observationCursor, limit: 4)
-        observationCursor = candidates.last?.record.native_id ?? ""
-        let unclaimed = try await catalog.unclaimedRebuildItemIDs(candidates.map { $0.record.native_id })
-        let heldObservations = try await ledger.objectsUnderHeldDeletion(candidates.map { $0.record.native_id })
-        var manifests: [String: NASDirectoryManifest] = [:]
-        for version in candidates {
-            if heldObservations.contains(version.record.native_id) || unclaimed.contains(version.record.native_id) { continue }
-            do {
-                try Task.checkCancellation(); guard mayRun() else { throw CancellationError() }
-                try await requireCleanupClear(paths: [version.record.observation.path])
-                let state = try await ledger.objectState(version.record.native_id)
-                guard state == nil || (state!.remoteConfirmed && !state!.pendingProjection), let parentID = version.parentID,
-                      let parent = try await ledger.objectVersion(parentID) else { continue }
-                let old = version.record.observation, parentPath = parent.record.observation.path
-                let manifest: NASDirectoryManifest
-                if let cached = manifests[parentPath] { manifest = cached }
-                else { manifest = try await NASDirectoryManifest.read(scope: profile.scope, client: profile.clientID, path: parentPath, transport: client); manifests[parentPath] = manifest }
-                let exact = manifest.entries.first { $0.name == (old.path as NSString).lastPathComponent }
-                let matches = manifest.entries.filter { $0.kind == old.kind && $0.device == old.device && $0.inode == old.inode }
-                guard let entry = exact ?? (matches.count == 1 ? matches[0] : nil) else { continue }
-                let candidatePath = [parentPath, entry.name].filter { !$0.isEmpty }.joined(separator: "/")
-                try await requireCleanupClear(paths: [candidatePath])
-                if old.physical_id != nil, candidatePath == old.path, entry.device == old.device, entry.inode == old.inode,
-                   entry.kind == old.kind, old.kind == "directory" || (entry.size == old.size && entry.mtime_ns == old.mtime_ns && entry.ctime_ns == old.ctime_ns) { continue }
-                let fresh = try await client.observeObject(scope: profile.scope, client: profile.clientID, path: candidatePath)
-                guard fresh != old, fresh.physical_id != nil else { continue }
-                let draft = NASObjectRefresh(scope: profile.scope, client: profile.clientID, operation: "scheduled-observation", objectID: version.record.id,
-                    expectedRevision: version.record.revision, parent: parent.record.id, expected: fresh)
-                let request = NASObjectRefresh(scope: profile.scope, client: profile.clientID, operation: "observe-" + (try draft.requestDigest()),
-                    objectID: draft.object_id, expectedRevision: draft.expected_revision, parent: draft.parent, expected: fresh)
-                _ = try await client.refreshObject(request)
-            } catch { failure = error }
+        var sentRefresh = false
+        let now = ProcessInfo.processInfo.systemUptime
+        if remoteObservationInterval <= 0 || now >= nextRemoteObservationAt {
+            if remoteObservationInterval > 0 {
+                nextRemoteObservationAt = now + remoteObservationInterval
+            }
+            // Metadata manifests are a cheap change hint. Full observation/hash is
+            // requested only for changed metadata, identity enrichment, or a move
+            // candidate. A dev/inode match only chooses a candidate; the NAS refresh
+            // still requires its durable physical identity before accepting a move.
+            let candidates = try await ledger.remoteObservationCandidates(clientID: profile.clientID, afterID: observationCursor, limit: 4)
+            observationCursor = candidates.last?.record.native_id ?? ""
+            let unclaimed = try await catalog.unclaimedRebuildItemIDs(candidates.map { $0.record.native_id })
+            let heldObservations = try await ledger.objectsUnderHeldDeletion(candidates.map { $0.record.native_id })
+            var manifests: [String: NASDirectoryManifest] = [:]
+            for version in candidates {
+                if heldObservations.contains(version.record.native_id) || unclaimed.contains(version.record.native_id) { continue }
+                do {
+                    try Task.checkCancellation(); guard mayRun() else { throw CancellationError() }
+                    try await requireCleanupClear(paths: [version.record.observation.path])
+                    let state = try await ledger.objectState(version.record.native_id)
+                    guard state == nil || (state!.remoteConfirmed && !state!.pendingProjection), let parentID = version.parentID,
+                          let parent = try await ledger.objectVersion(parentID) else { continue }
+                    let old = version.record.observation, parentPath = parent.record.observation.path
+                    let manifest: NASDirectoryManifest
+                    if let cached = manifests[parentPath] { manifest = cached }
+                    else { manifest = try await NASDirectoryManifest.read(scope: profile.scope, client: profile.clientID, path: parentPath, transport: client); manifests[parentPath] = manifest }
+                    let exact = manifest.entries.first { $0.name == (old.path as NSString).lastPathComponent }
+                    let matches = manifest.entries.filter { $0.kind == old.kind && $0.device == old.device && $0.inode == old.inode }
+                    guard let entry = exact ?? (matches.count == 1 ? matches[0] : nil) else { continue }
+                    let candidatePath = [parentPath, entry.name].filter { !$0.isEmpty }.joined(separator: "/")
+                    try await requireCleanupClear(paths: [candidatePath])
+                    if old.physical_id != nil, candidatePath == old.path, entry.device == old.device, entry.inode == old.inode,
+                       entry.kind == old.kind, old.kind == "directory" || (entry.size == old.size && entry.mtime_ns == old.mtime_ns && entry.ctime_ns == old.ctime_ns) { continue }
+                    let fresh = try await client.observeObject(scope: profile.scope, client: profile.clientID, path: candidatePath)
+                    guard fresh != old, fresh.physical_id != nil else { continue }
+                    let draft = NASObjectRefresh(scope: profile.scope, client: profile.clientID, operation: "scheduled-observation", objectID: version.record.id,
+                        expectedRevision: version.record.revision, parent: parent.record.id, expected: fresh)
+                    let request = NASObjectRefresh(scope: profile.scope, client: profile.clientID, operation: "observe-" + (try draft.requestDigest()),
+                        objectID: draft.object_id, expectedRevision: draft.expected_revision, parent: draft.parent, expected: fresh)
+                    sentRefresh = true
+                    _ = try await client.refreshObject(request)
+                } catch { failure = error }
+            }
         }
-        // Includes a successfully committed refresh whose response was lost.
-        try await fetchRemoteChanges()
+        // Only re-fetch changes when a refresh was actually attempted in this pass.
+        if sentRefresh {
+            if try await fetchRemoteChanges() { didWork = true }
+        }
         let events = try await ledger.pendingRemoteChanges(clientID: profile.clientID, afterSequence: incomingCursor, limit: 8)
+        if !events.isEmpty { didWork = true }
         incomingCursor = events.last?.sequence ?? 0
         let timestamps = events.filter(\.updatesOnlyDirectoryTimes)
         let heldTimestamps = try await ledger.objectsUnderHeldDeletion(timestamps.map { $0.before[0].native_id })
@@ -396,6 +410,7 @@ extension NASKernelSession {
         }
         try await reconcileRestoredDirectory(root: root)
         if let failure { throw failure }
+        return didWork
     }
 
     func execute(_ lease: KernelLease, recovery: Bool,

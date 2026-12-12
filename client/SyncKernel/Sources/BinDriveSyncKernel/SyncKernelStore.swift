@@ -5,6 +5,7 @@ import Foundation
 /// The current CLI only writes shadow plans; production activation is not wired.
 public actor SyncKernelStore {
     public nonisolated static let currentSchemaVersion = 14
+    var nativeDispatchCursor: Int64 = 0
     let db: SQLiteConnection
     public let scopeID: String
     public let domainID: String
@@ -319,6 +320,16 @@ public actor SyncKernelStore {
         public let discoveryResolutionsTotal: Int
     }
 
+    // A pre-upgrade version may still rely on the original namespace proof.
+    // Only retire it after that evidence is part of the canonical version.
+    private static let settledBaseline = """
+        ib.path != ''
+        AND EXISTS (SELECT 1 FROM object_versions v WHERE v.object_id = ib.object_id
+            AND (json_extract(ib.payload,'$.observation.namespaceBase') IS NULL
+              OR json_extract(v.payload,'$.namespaceBase') = json_extract(ib.payload,'$.observation.namespaceBase')))
+        AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.object_id = ib.object_id AND o.state != 'committed')
+        """
+
     public func baselineCompactionCounts() throws -> BaselineCompactionCounts {
         func count(_ sql: String) throws -> Int {
             try db.scalar(sql).flatMap(Int.init) ?? 0
@@ -327,9 +338,7 @@ public actor SyncKernelStore {
             importedBaselinesTotal: try count("SELECT COUNT(*) FROM imported_baselines"),
             importedBaselinesPrunable: try count("""
                 SELECT COUNT(*) FROM imported_baselines ib
-                 WHERE ib.path != ''
-                   AND EXISTS (SELECT 1 FROM object_versions v WHERE v.object_id = ib.object_id)
-                   AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.object_id = ib.object_id AND o.state != 'committed')
+                 WHERE \(Self.settledBaseline)
                 """),
             baselineIntentsTotal: try count("SELECT COUNT(*) FROM baseline_intents"),
             baselineIntentsPrunable: try count("""
@@ -364,9 +373,7 @@ public actor SyncKernelStore {
                 DELETE FROM imported_baselines
                  WHERE rowid IN (
                      SELECT ib.rowid FROM imported_baselines ib
-                      WHERE ib.path != ''
-                        AND EXISTS (SELECT 1 FROM object_versions v WHERE v.object_id = ib.object_id)
-                        AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.object_id = ib.object_id AND o.state != 'committed')
+                      WHERE \(Self.settledBaseline)
                       LIMIT ?
                  )
                 """, [.integer(Int64(batchLimit))])
@@ -499,7 +506,8 @@ public actor SyncKernelStore {
         try db.execute("INSERT INTO imported_baselines VALUES(?,?,?,?,?)", [.text(id), .text(baseline.receipt.object.id),
             .text(baseline.request.expected.path), .text(baseline.request.decision), .text(encoded)])
         try saveObjectVersion(.init(record: baseline.receipt.object, parentID: baseline.observation.parentID,
-            localGeneration: baseline.request.legacy_base?.generation ?? baseline.request.local_generation, operationID: nil))
+            localGeneration: baseline.request.legacy_base?.generation ?? baseline.request.local_generation, operationID: nil,
+            namespaceBase: baseline.observation.namespaceBase))
         if baseline.receipt.object.observation.kind == "directory" {
             try registerConfirmedParent(objectID: id, revision: baseline.receipt.object.revision)
         }
@@ -617,6 +625,25 @@ public actor SyncKernelStore {
     public func nativePayload(_ id: String) throws -> KernelNativePayload? {
         guard let raw = try db.scalar("SELECT payload FROM native_payloads WHERE id=?", [.text(id)]) else { return nil }
         return try JSONDecoder().decode(KernelNativePayload.self, from: Data(raw.utf8))
+    }
+
+    public func unboundNativeCallbackPayloads(requestID: String) throws -> [KernelNativePayload] {
+        guard !requestID.isEmpty, !requestID.contains("\0") else { return [] }
+        let rows = try db.rows("""
+            SELECT np.payload FROM native_payloads np
+            WHERE np.operation_id IS NULL AND np.response IS NULL
+              AND json_extract(np.payload,'$.requestID')=?
+              AND json_extract(np.payload,'$.origin')='nativeCallback'
+              AND NOT EXISTS (SELECT 1 FROM provisional_capture_slots s WHERE s.payload_id=np.id)
+              AND NOT EXISTS (SELECT 1 FROM provisional_reservations r WHERE r.payload_id=np.id)
+              AND NOT EXISTS (SELECT 1 FROM provisional_replay_conflicts c WHERE c.payload_id=np.id)
+              AND NOT EXISTS (SELECT 1 FROM provisional_capture_retirements t WHERE t.payload_id=np.id)
+            ORDER BY np.rowid DESC LIMIT 16
+            """, [.text(requestID)])
+        return try rows.map { row in
+            guard let raw = row[0] else { throw KernelError.schemaMismatch }
+            return try JSONDecoder().decode(KernelNativePayload.self, from: Data(raw.utf8))
+        }
     }
 
     /// Capture retention precedes identity lookup. Admission atomically binds

@@ -157,4 +157,90 @@ final class MenuBarRecoveryPlanTests: XCTestCase {
         let sample = observation([peer("lost", -4500, mode: "visible")], mainX: 1240)
         XCTAssertEqual(MenuBarRecoveryPlan.evaluate(previous: sample, current: sample), .deferred(.noVisibleDestination))
     }
+
+    func testVisibleOrderAlignmentMovesSingleDriftedItemDirectlyBeforeSuccessor() {
+        // Mirrors live case: Sogou landed at far left of visible bar instead of between tizi and wifi.
+        let peers = [
+            peer("sogou", 863, mode: "visible", window: 30),
+            peer("tinycal", 904, mode: "visible", window: 31),
+            peer("tizi", 1056, mode: "visible", window: 32),
+            peer("wifi", 1086, mode: "visible", window: 33),
+            peer("clock", 1238, mode: "visible", window: 34, fixed: true),
+        ]
+        let sample = observation(peers, mainX: 825)
+        let result = MenuBarRecoveryPlan.evaluate(
+            previous: sample,
+            current: sample,
+            visibleOrder: ["tinycal", "tizi", "sogou", "wifi"],
+            alignVisibleOrder: true
+        )
+        guard case let .move(move) = result else { return XCTFail("Expected single visible-order move, got \(result)") }
+        XCTAssertEqual(move.id, "sogou")
+        XCTAssertEqual(move.sourceWindowID, 30)
+        XCTAssertEqual(move.destinationWindowID, 33)
+        XCTAssertEqual(move.destinationPoint, CGPoint(x: 1087, y: 12))
+    }
+
+    func testVisibleOrderAlignmentUsesPredecessorWhenItemBelongsAtTail() {
+        let peers = [
+            peer("sogou", 863, mode: "visible", window: 30),
+            peer("tinycal", 904, mode: "visible", window: 31),
+            peer("tizi", 1056, mode: "visible", window: 32),
+        ]
+        let sample = observation(peers, mainX: 825)
+        let result = MenuBarRecoveryPlan.evaluate(
+            previous: sample,
+            current: sample,
+            visibleOrder: ["tinycal", "tizi", "sogou"],
+            alignVisibleOrder: true
+        )
+        guard case let .move(move) = result else { return XCTFail("Expected tail visible-order move, got \(result)") }
+        XCTAssertEqual(move.id, "sogou")
+        XCTAssertEqual(move.destinationWindowID, 32)
+        XCTAssertEqual(move.destinationPoint.x, 1079)
+    }
+
+    func testVisibleOrderAlignmentIsUnchangedWhenPhysicalOrderMatches() {
+        let peers = [
+            peer("tinycal", 904, mode: "visible", window: 31),
+            peer("tizi", 1056, mode: "visible", window: 32),
+            peer("sogou", 1086, mode: "visible", window: 30),
+        ]
+        let sample = observation(peers, mainX: 825)
+        XCTAssertEqual(
+            MenuBarRecoveryPlan.evaluate(
+                previous: sample,
+                current: sample,
+                visibleOrder: ["tinycal", "tizi", "sogou"],
+                alignVisibleOrder: true
+            ),
+            .unchanged
+        )
+    }
+
+    func testRecoveryThrottleBacksOffProgressivelyAndResetsOnSuccess() {
+        var throttle = MenuBarRecoveryThrottle()
+        throttle.recordInputInterrupt(id: "sogou", now: 100)
+        XCTAssertTrue(throttle.isCooledDown(id: "sogou", now: 104))
+        XCTAssertFalse(throttle.isCooledDown(id: "sogou", now: 105))
+        XCTAssertTrue(throttle.persistentlyFailedIDs().isEmpty)
+
+        throttle.recordFailure(id: "sogou", now: 200)
+        XCTAssertTrue(throttle.isCooledDown(id: "sogou", now: 214))
+        XCTAssertFalse(throttle.isCooledDown(id: "sogou", now: 215))
+        XCTAssertTrue(throttle.persistentlyFailedIDs().isEmpty)
+
+        throttle.recordFailure(id: "sogou", now: 220)
+        XCTAssertTrue(throttle.isCooledDown(id: "sogou", now: 279))
+        XCTAssertFalse(throttle.isCooledDown(id: "sogou", now: 280))
+        XCTAssertEqual(throttle.persistentlyFailedIDs(), ["sogou"])
+
+        throttle.recordFailure(id: "sogou", now: 300)
+        XCTAssertTrue(throttle.isCooledDown(id: "sogou", now: 599))
+        XCTAssertFalse(throttle.isCooledDown(id: "sogou", now: 600))
+
+        throttle.recordSuccess(id: "sogou")
+        XCTAssertFalse(throttle.isCooledDown(id: "sogou", now: 301))
+        XCTAssertTrue(throttle.persistentlyFailedIDs().isEmpty)
+    }
 }

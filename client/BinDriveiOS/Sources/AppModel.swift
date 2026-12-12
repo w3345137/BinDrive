@@ -36,11 +36,15 @@ enum PlaybackConnectionError: LocalizedError, Equatable {
     @Published var reconnecting = false
     @Published var error: String?
     @Published var offline: [OfflineFile] = []
+    var visibleOffline: [OfflineFile] { offline.filter { DirectoryVisibility.isVisible($0.remotePath) } }
     @Published var downloading: NASFile? { didSet { updateRecoverySuspension() } }
     @Published var completed: Int64 = 0
     @Published var downloadTotal: Int64 = 0
+    @Published private(set) var preparingVideo: String?
     @Published var pairingStatus: String?
     @Published var showingPreview = false
+    private(set) var managedMode = false
+    private var managed: ManagedNAS?
     private var client: MobileClient
     private let queue = DispatchQueue(label: "bindrive.mobile.operations", qos: .userInitiated)
     private var started = false
@@ -55,13 +59,14 @@ enum PlaybackConnectionError: LocalizedError, Equatable {
     private let pathQueue = DispatchQueue(label: "bindrive.mobile.network-path")
     private var pathMonitoring = false
     private var lastRoute: ConnectionRoute?
+    private var needsForegroundRebind = false
     private let storage: URL
     private let statePath: URL
     private var progress: DownloadProgress?
 
     func logLine(_ message: String) {
         diagnostics.record(message)
-        if message.hasPrefix("recovery result=") || message.hasPrefix("manual-login result=") {
+        if message.hasPrefix("recovery result=") || message.hasPrefix("manual-login result=") || message.hasPrefix("stream prepared") {
             diagnostics.record("bridge=" + client.diagnostics())
         }
     }
@@ -81,7 +86,18 @@ enum PlaybackConnectionError: LocalizedError, Equatable {
         var excluded = base
         var values = URLResourceValues(); values.isExcludedFromBackup = true
         try? excluded.setResourceValues(values)
-        client = Self.makeClient(statePath: statePath)
+        let profile = base.appendingPathComponent("sync-reader.json")
+        managedMode = FileManager.default.fileExists(atPath: profile.path)
+        if managedMode {
+            client = MobileNewManagedClient(statePath.path)!
+            do {
+                let service = try ManagedNAS(file: profile, client: client)
+                managed = service
+                settings = NASSettings(peer: service.profile.peer, serverName: service.profile.serverName, root: "/", account: service.profile.client)
+            } catch { self.error = "设备配对资料暂不可用，请解锁后重新启动 BinDrive。" }
+        } else {
+            client = Self.makeClient(statePath: statePath)
+        }
         if let data = try? Data(contentsOf: storage.appendingPathComponent("index.json")),
            let files = try? JSONDecoder().decode([OfflineFile].self, from: data) {
             offline = files.filter { FileManager.default.fileExists(atPath: storage.appendingPathComponent($0.localPath).path) }
@@ -124,7 +140,8 @@ enum PlaybackConnectionError: LocalizedError, Equatable {
         return result
     }
     private var hasSavedConnection: Bool {
-        !settings.peer.isEmpty && !settings.serverName.isEmpty && !settings.root.isEmpty
+        if managedMode { return managed != nil }
+        return !settings.peer.isEmpty && !settings.serverName.isEmpty && !settings.root.isEmpty
             && !settings.account.isEmpty && !CredentialStore.read(settings.credentialKey).isEmpty
     }
     private func recoveryChanged() {
@@ -166,6 +183,7 @@ enum PlaybackConnectionError: LocalizedError, Equatable {
         _ = await recovery.recover(reason: "foreground")
     }
     func enteredBackground() {
+        needsForegroundRebind = true
         recovery.setActive(false)
         logLine("lifecycle background")
     }
@@ -181,8 +199,11 @@ enum PlaybackConnectionError: LocalizedError, Equatable {
         // NWPath equality also changes for metadata that does not change the
         // active route. Cancelling on every callback starves cellular dials.
         let available = path.status == .satisfied
+        if available, let active = path.availableInterfaces.first(where: { path.usesInterfaceType($0.type) }) {
+            client.setDefaultInterface(active.name)
+        }
         let interfaces = path.availableInterfaces.filter { path.usesInterfaceType($0.type) }
-            .map { "\($0.type):\($0.index)" }.sorted()
+            .map { "\($0.type):\($0.name):\($0.index)" }.sorted()
         let route = ConnectionRoute(available: available, interfaces: interfaces)
         let previous = lastRoute
         lastRoute = route
@@ -216,8 +237,12 @@ enum PlaybackConnectionError: LocalizedError, Equatable {
                 try await waitForBackend()
                 try Task.checkCancellation()
                 let c = client
+                let m = managed
                 // Includes cold-start login failures as well as session probes.
-                try await run { try c.repairNetwork() }
+                try await run {
+                    m?.reader.refreshTransport(false)
+                    try c.repairNetwork()
+                }
             }
             throw error
         }
@@ -225,6 +250,20 @@ enum PlaybackConnectionError: LocalizedError, Equatable {
     private func performRecoveryAttempt(resetTransport: Bool) async throws {
         try Task.checkCancellation()
         try await ensureStarted()
+        if managedMode {
+            guard let managed else { throw ConnectionFailure.configuration }
+            let shouldRebind = resetTransport || needsForegroundRebind
+            needsForegroundRebind = false
+            if shouldRebind {
+                try? await run { managed.reader.refreshTransport(true) }
+            }
+            if tailnetState != "Running" { try await waitForBackend() }
+            guard tailnetState != "NeedsLogin" else { throw ConnectionFailure.authentication }
+            try await run { try managed.reader.health() }
+            network = "自建组网已连接"
+            CredentialStore.delete("managed-headscale-enrollment")
+            return
+        }
         let c = client, s = settings
         do {
             try await run {
@@ -274,11 +313,11 @@ enum PlaybackConnectionError: LocalizedError, Equatable {
                 tailnetState = status.state
                 switch status.state {
                 case "Running":
-                    network = "Tailscale 已连接"
-                    CredentialStore.delete("tailscale-auth-key")
-                case "NeedsLogin": network = "需要登录 Tailscale"
-                case "NoState", "Starting": network = "正在恢复 Tailscale 连接…"
-                default: network = "Tailscale：\(status.state)"
+                    network = managedMode ? "自建组网已连接" : "Tailscale 已连接"
+                    CredentialStore.delete(managedMode ? "managed-headscale-enrollment" : "tailscale-auth-key")
+                case "NeedsLogin": network = managedMode ? "此设备需要在自建组网重新登记" : "需要登录 Tailscale"
+                case "NoState", "Starting": network = managedMode ? "正在连接自建组网…" : "正在恢复 Tailscale 连接…"
+                default: network = managedMode ? "自建组网：\(status.state)" : "Tailscale：\(status.state)"
                 }
                 if let url = URL(string: status.authURL), url.scheme == "https", url.host == "login.tailscale.com" { authURL = url }
                 else { authURL = nil }
@@ -408,9 +447,16 @@ enum PlaybackConnectionError: LocalizedError, Equatable {
         recovery.setEnabled(true)
         guard await recovery.recover(reason: "request") else { throw recovery.failure ?? .network }
     }
-    func list(_ path: String, offset: Int) async throws -> Listing.Payload {
+    func list(_ path: String, from cursor: DirectoryCursor) async throws -> VisibleDirectoryPage {
+        guard DirectoryVisibility.isVisible(path) else { return VisibleDirectoryPage(files: [], next: nil) }
+        return try await VisibleDirectoryPage.load(from: cursor) { cursor in
+            try await self.listRaw(path, cursor: cursor)
+        }
+    }
+
+    private func listRaw(_ path: String, cursor: DirectoryCursor) async throws -> Listing.Payload {
         try await requireConnection()
-        do { return try await listOnce(path, offset: offset) }
+        do { return try await listOnce(path, cursor: cursor) }
         catch {
             let kind = ConnectionFailure.classify(error)
             guard kind.retryable || kind == .cancelled && recovery.pending else { throw error }
@@ -418,11 +464,22 @@ enum PlaybackConnectionError: LocalizedError, Equatable {
                 recovery.invalidate(reason: "list-\(kind.rawValue)", resetTransport: true)
             }
             guard await recovery.recover(reason: "list") else { throw recovery.failure ?? kind }
-            do { return try await listOnce(path, offset: offset) }
+            do { return try await listOnce(path, cursor: cursor) }
             catch { recovery.markFailed(ConnectionFailure.classify(error)); throw error }
         }
     }
-    private func listOnce(_ path: String, offset: Int) async throws -> Listing.Payload {
+    private func listOnce(_ path: String, cursor: DirectoryCursor) async throws -> Listing.Payload {
+        let offset = cursor.offset
+        if let managed {
+            let generation = recovery.revision
+            let snapshot = cursor.snapshot ?? ""
+            guard offset == 0 || !snapshot.isEmpty else { throw ConnectionFailure.configuration }
+            let relative = String(path.dropFirst())
+            let raw = try await run { try self.call { managed.reader.list(relative, snapshot: snapshot, offset: offset, error: $0) } }
+            let page = try JSONDecoder().decode(ReaderDirectory.self, from: Data(raw.utf8))
+            guard generation == recovery.revision, offset == 0 || page.snapshot == snapshot else { throw ConnectionFailure.session }
+            return Listing.Payload(files: try page.entries.map { try $0.file(in: path) }, total: page.total, snapshot: page.snapshot)
+        }
         let c = client, revision = recovery.revision
         let json: String = try await run { try self.call({ c.list(path, offset: offset, error: $0) }) }
         guard revision == recovery.revision else { throw ConnectionFailure.session }
@@ -431,6 +488,9 @@ enum PlaybackConnectionError: LocalizedError, Equatable {
     /// Verify upstream access before navigation, then recreate the stream URL
     /// after recovery (the bridge may have no valid session before the retry).
     func play(_ file: NASFile) async -> FileRoute? {
+        guard preparingVideo == nil else { return nil }
+        preparingVideo = file.path
+        defer { preparingVideo = nil }
         #if !canImport(MobileVLCKit)
         guard file.nativeStreamable else {
             self.error = "当前版本暂不能在应用内流式播放这种格式。"
@@ -442,12 +502,30 @@ enum PlaybackConnectionError: LocalizedError, Equatable {
             for attempt in 0..<2 {
                 do {
                     let c = client
-                    let raw: String = try await run { try self.call({ c.streamURL(file.path, error: $0) }) }
+                    let raw: String
+                    if let managed {
+                        guard let version = file.readerVersion else { throw ConnectionFailure.configuration }
+                        let ref = try version.encoded()
+                        raw = try await run { try self.call { managed.reader.streamURL(ref, name: file.name, error: $0) } }
+                    } else {
+                        raw = try await run { try self.call { c.streamURL(file.path, error: $0) } }
+                    }
                     guard let url = URL(string: raw) else { throw ConnectionFailure.other }
-                    try await Self.verifyStream(url)
+                    if managed == nil { try await Self.verifyStream(url) }
+                    logLine("stream prepared decoder=" + (file.nativeStreamable ? "native" : "vlc"))
                     return .player(PlaybackItem(url: url, title: file.name, useVLC: !file.nativeStreamable))
                 } catch {
                     let kind = ConnectionFailure.classify(error)
+                    let reason = error.localizedDescription
+                    let known = ["文件版本核对失败", "文件分段校验失败", "unexpected EOF", "EOF"]
+                    if let index = known.firstIndex(of: reason) {
+                        logLine("stream preparation check=" + ["version", "range", "short-read", "empty-read"][index])
+                    } else if reason.hasPrefix("同步服务返回 HTTP "), let code = Int(reason.split(separator: " ").last ?? "") {
+                        logLine("stream preparation HTTP=" + String(code))
+                    } else {
+                        let ns = error as NSError
+                        logLine("stream preparation kind=" + kind.rawValue + " code=" + String(ns.code))
+                    }
                     guard attempt == 0, kind.retryable || kind == .cancelled && recovery.pending else { throw error }
                     if !recovery.pending && !recovery.running {
                         recovery.invalidate(reason: "stream-unavailable", resetTransport: true)
@@ -463,6 +541,10 @@ enum PlaybackConnectionError: LocalizedError, Equatable {
         }
         return nil
     }
+    func closePlayback(_ url: URL) {
+        managed?.reader.endStream(url.absoluteString)
+    }
+
     static func verifyStream(_ url: URL) async throws {
         var request = URLRequest(url: url)
         request.httpMethod = "HEAD"
@@ -473,14 +555,27 @@ enum PlaybackConnectionError: LocalizedError, Equatable {
             throw PlaybackConnectionError.httpStatus((response as? HTTPURLResponse)?.statusCode ?? 0)
         }
     }
+    private func offlineKey(_ file: NASFile) -> String {
+        let identity = file.readerVersion.map { "object:" + $0.object } ?? file.path
+        return MobileCacheKey(settings.credentialKey + "|" + identity)
+    }
+
+    func cachedFile(_ file: NASFile) -> OfflineFile? {
+        let key = offlineKey(file)
+        if let current = offline.first(where: { $0.id == key }) { return current }
+        // Preserve existing path-keyed offline files across this upgrade.
+        let old = MobileCacheKey(settings.credentialKey + "|" + file.path)
+        return offline.first { $0.id == old && $0.matches(file) }
+    }
+
     func open(_ file: NASFile) async -> FileRoute? {
-        let key = MobileCacheKey(settings.credentialKey + "|" + file.path)
-        if let cached = offline.first(where: { $0.id == key }) {
+        if managedMode && file.readerVersion == nil { error = "该文件尚无可读取的已确认版本，请刷新目录后重试。"; return nil }
+        if let cached = cachedFile(file) {
             if FileManager.default.fileExists(atPath: localURL(cached).path) {
                 if cached.matches(file) { return openLocal(cached) }
                 // Keep the last good offline copy until a replacement succeeds.
             } else {
-                offline.removeAll { $0.id == key }
+                offline.removeAll { $0.localPath == cached.localPath }
                 try? saveIndex()
             }
         }
@@ -491,7 +586,7 @@ enum PlaybackConnectionError: LocalizedError, Equatable {
     func openLocal(_ file: OfflineFile) -> FileRoute? {
         let url = localURL(file)
         guard FileManager.default.fileExists(atPath: url.path) else {
-            offline.removeAll { $0.id == file.id }
+            offline.removeAll { $0.localPath == file.localPath }
             try? saveIndex()
             error = "本地副本已不存在，请回到 NAS 文件列表重新下载。"
             return nil
@@ -513,8 +608,8 @@ enum PlaybackConnectionError: LocalizedError, Equatable {
     }
     func download(_ file: NASFile) async -> FileRoute? {
         guard downloading == nil else { return nil }
-        let key = MobileCacheKey(settings.credentialKey + "|" + file.path)
-        if let cached = offline.first(where: { $0.id == key }),
+        let key = offlineKey(file)
+        if let cached = cachedFile(file),
            cached.matches(file), FileManager.default.fileExists(atPath: localURL(cached).path) {
             return openLocal(cached)
         }
@@ -523,7 +618,9 @@ enum PlaybackConnectionError: LocalizedError, Equatable {
         guard downloading == nil else { return nil }
         downloading = file; completed = 0; downloadTotal = file.size
         defer { downloading = nil; progress = nil }
-        let relative = key + "/" + file.name
+        guard key == offlineKey(file), !file.name.isEmpty, ![".", ".."].contains(file.name),
+              !file.name.contains("/") else { return nil }
+        let relative = "body-" + UUID().uuidString + "/" + file.name
         let destination = storage.appendingPathComponent(relative)
         let handler = DownloadProgress { [weak self] count, total in
             Task { @MainActor in self?.completed = count; self?.downloadTotal = total }
@@ -531,12 +628,21 @@ enum PlaybackConnectionError: LocalizedError, Equatable {
         progress = handler
         do {
             let c = client
-            try await run { try c.download(file.path, destination: destination.path, expected: file.size, progress: handler) }
-            offline.removeAll { $0.id == key }
-            offline.insert(OfflineFile(id: key, name: file.name, remotePath: file.path, localPath: relative,
-                size: file.size, savedAt: Date(), remoteModifiedAt: file.modifiedAt), at: 0)
-            try saveIndex(); return openLocal(offline[0])
+            if let managed {
+                guard let version = file.readerVersion else { throw ConnectionFailure.configuration }
+                let ref = try version.encoded()
+                try await run { try managed.reader.download(ref, destination: destination.path, progress: handler) }
+                logLine("reader content verified")
+            } else {
+                try await run { try c.download(file.path, destination: destination.path, expected: file.size, progress: handler) }
+            }
+            let entry = OfflineFile(id: key, name: file.name, remotePath: file.path, localPath: relative,
+                size: file.size, savedAt: Date(), remoteModifiedAt: file.modifiedAt, readerRevision: file.readerVersion?.revision)
+            offline = try entry.publish(replacing: offline, storage: storage)
+            return openLocal(entry)
         } catch {
+            // Only this attempt owns this newly allocated directory.
+            try? FileManager.default.removeItem(at: destination.deletingLastPathComponent())
             let kind = ConnectionFailure.classify(error)
             if kind.retryable { recovery.invalidate(reason: "download-failed", resetTransport: true) }
             self.error = kind == .cancelled ? nil : kind.message
@@ -547,12 +653,14 @@ enum PlaybackConnectionError: LocalizedError, Equatable {
     func localURL(_ file: OfflineFile) -> URL { storage.appendingPathComponent(file.localPath) }
     func remove(_ file: OfflineFile) {
         do {
-            try FileManager.default.removeItem(at: localURL(file).deletingLastPathComponent())
-            offline.removeAll { $0.id == file.id }; try saveIndex()
+            guard offline.contains(where: { $0.localPath == file.localPath }) else { return }
+            let retained = offline.filter { $0.localPath != file.localPath }
+            try OfflineFile.save(retained, storage: storage)
+            offline = retained
+            try FileManager.default.removeItem(at: localURL(file))
         } catch { self.error = error.localizedDescription }
     }
     private func saveIndex() throws {
-        try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
-        try JSONEncoder().encode(offline).write(to: storage.appendingPathComponent("index.json"), options: .atomic)
+        try OfflineFile.save(offline, storage: storage)
     }
 }

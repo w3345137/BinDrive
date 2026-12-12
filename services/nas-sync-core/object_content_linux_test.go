@@ -119,3 +119,33 @@ func TestSnapshotCopyDoesNotBlockUnrelatedMutationAndRejectsChangedObject(t *tes
 		})
 	}
 }
+
+func TestPreviewRangeReadsOnlySelectedSpanAndRejectsStaleVersion(t *testing.T) {
+	c, root, _ := objectFixture(t)
+	ctx := context.Background()
+	path := filepath.Join(root, "clip.avi")
+	content := bytes.Repeat([]byte("abcdefghij"), 100)
+	if err := os.WriteFile(path, content, 0600); err != nil {
+		t.Fatal(err)
+	}
+	parent := importObject(t, c, "", "root", "")
+	r := importObject(t, c, "clip.avi", "clip", parent.ID)
+	for _, offset := range []int{0, 456, len(content) - 4} {
+		b, err := c.PreviewRange(ctx, r, int64(offset), int64(offset+3))
+		if err != nil || !bytes.Equal(b, content[offset:offset+4]) {
+			t.Fatal(offset, err)
+		}
+	}
+	if _, err := c.PreviewRange(ctx, r, 0, int64(len(content))); err == nil {
+		t.Fatal("accepted invalid range")
+	}
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, content, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := c.PreviewRange(ctx, r, 0, 3); err == nil || len(b) != 0 {
+		t.Fatal("returned bytes from replaced inode")
+	}
+}

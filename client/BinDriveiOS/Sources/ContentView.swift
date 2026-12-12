@@ -18,6 +18,16 @@ struct ContentView: View {
                     }
                     .tabItem { Label("设置", systemImage: "gearshape.fill") }
                 }
+            } else if model.managedMode {
+                NavigationStack {
+                    Form {
+                        Section("NAS 同步服务") {
+                            Text(model.connectionStatus)
+                            Button("重新连接") { Task { await model.reconnect() } }.disabled(model.reconnecting)
+                        }
+                        if !model.visibleOffline.isEmpty { NavigationLink("已下载文件") { OfflineView() } }
+                    }.navigationTitle("BinDrive")
+                }
             } else {
                 ConnectView()
             }
@@ -44,6 +54,7 @@ struct ContentView: View {
 
 /// 同一导航栈内，目录之后才进入播放或预览页面。
 struct FileRouteView: View {
+    @EnvironmentObject private var model: AppModel
     let route: FileRoute
     @Binding var navigation: [FileRoute]
 
@@ -53,6 +64,9 @@ struct FileRouteView: View {
             FileListView(path: path, navigation: $navigation)
         case .player(let item):
             PlayerView(item: item)
+                .onDisappear {
+                    if !navigation.contains(route) { model.closePlayback(item.url) }
+                }
         case .preview(let item):
             PreviewView(url: item.url)
                 .navigationTitle(item.url.lastPathComponent)

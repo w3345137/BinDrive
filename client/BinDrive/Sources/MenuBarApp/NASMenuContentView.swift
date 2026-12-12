@@ -229,9 +229,9 @@ struct MenuContentView: View {
     @State private var showLicense = false
     @State private var activityFilter: NASActivityFilter = .all
     @State private var timeMachineHistoryExpanded = false
-    @State private var tailscaleTargetDraft = ""
-    @State private var tailscaleTargetSaved = false
-    @State private var tailscaleTargetRejected = false
+    @State private var tunnelTargetDraft = ""
+    @State private var tunnelTargetSaved = false
+    @State private var tunnelTargetRejected = false
     #if APP_STORE
     @State private var showingStoreDemo = false
     #endif
@@ -398,10 +398,10 @@ struct MenuContentView: View {
                             }
                             .onAppear {
                                 nasOnboarding.remoteAccessEnabled = model.isRemoteAccessEnabled
-                                nasOnboarding.tailscaleTarget = model.tailscaleTarget
+                                nasOnboarding.tunnelTarget = model.tunnelTarget
                                 nasOnboarding.onApplyRemoteAccess = { enabled, target in
                                     let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    if !trimmed.isEmpty { model.saveTailscaleTarget(trimmed) }
+                                    if !trimmed.isEmpty { model.saveTunnelTarget(trimmed) }
                                     model.setRemoteAccessEnabled(enabled)
                                 }
                                 nasOnboarding.onSaved = {
@@ -489,9 +489,9 @@ struct MenuContentView: View {
                         .font(.system(size: 14, weight: .semibold))
                     if model.hasStoredNASConfiguration {
                         Button {
-                            tailscaleTargetDraft = model.tailscaleTarget
-                            tailscaleTargetSaved = false
-                            tailscaleTargetRejected = false
+                            tunnelTargetDraft = model.tunnelTarget
+                            tunnelTargetSaved = false
+                            tunnelTargetRejected = false
                             showRemoteAccessPopover.toggle()
                         } label: {
                             HStack(spacing: 4) {
@@ -731,7 +731,7 @@ struct MenuContentView: View {
             if model.nasNeedsOTP {
                 Button("输入验证码") {
                     nasOnboarding.remoteAccessEnabled = model.isRemoteAccessEnabled
-                    nasOnboarding.tailscaleTarget = model.tailscaleTarget
+                    nasOnboarding.tunnelTarget = model.tunnelTarget
                     editingNASConfiguration = true
                     nasOnboarding.reauthorizeExisting()
                 }
@@ -812,20 +812,23 @@ struct MenuContentView: View {
         let queued = item.queuedUploadFiles
         let failed = item.failedFiles
         let inFlight = max(0, item.totalFiles - queued - failed)
-        return "进行中 \(inFlight.formatted()) 项 · 排队 \(queued.formatted()) 项 · 失败 \(failed.formatted()) 项\n"
+        let finder = model.finderUploadErrors.count
+        let failures = [failed > 0 || finder == 0 ? "传输失败 \(failed) 项" : nil,
+                        finder > 0 ? "Finder 待处理 \(finder) 项" : nil].compactMap { $0 }.joined(separator: " · ")
+        return "进行中 \(inFlight.formatted()) 项 · 排队 \(queued.formatted()) 项 · \(failures)\n"
             + "上传 \(item.uploadFiles.formatted()) 项 · \(formatBytes(item.uploadBytes))\n"
             + "下载 \(item.downloadFiles.formatted()) 项 · \(formatBytes(item.downloadBytes))"
     }
 
-    /// 外网访问（Tailscale 组网）折叠 Popover：从页头链路胶囊点击展开，主面板不再常驻占位。
+    /// 外网访问（远程组网）折叠 Popover：从页头链路胶囊点击展开，主面板不再常驻占位。
     private var remoteAccessPopover: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("外网访问（Tailscale）")
+                    Text("外网访问（远程组网）")
                         .font(.subheadline.weight(.semibold))
                     Text(model.isRemoteAccessEnabled
-                         ? (model.tailscaleTarget.isEmpty ? "已开启，请填写 NAS 组网地址" : model.tailscaleConnectionMessage)
+                         ? (model.tunnelTarget.isEmpty ? "已开启，请填写 NAS 组网地址" : model.tunnelConnectionMessage)
                          : "已关闭，仅在局域网直连 NAS")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -852,53 +855,49 @@ struct MenuContentView: View {
             }
 
             if model.isRemoteAccessEnabled {
-                if !model.tailscaleTarget.isEmpty {
+                if !model.tunnelTarget.isEmpty {
                     HStack {
                         Text("组网目标").font(.caption2).foregroundStyle(.secondary)
                         Spacer()
-                        Text(model.tailscaleTarget)
+                        Text(model.tunnelTarget)
                             .font(.caption2.monospaced())
                             .foregroundStyle(.primary)
                     }
-                    if model.tailscaleAuthorizationURL != nil {
-                        Button("前往授权本机加入组网") { model.openTailscaleAuthorization() }
+                    if model.tunnelAuthorizationURL != nil {
+                        Button("前往授权本机加入组网") { model.openTunnelAuthorization() }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
                             .frame(maxWidth: .infinity)
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
-                        guideStep(1, "在 NAS 安装 Tailscale 并登录账号") {
-                            Button("教程") {
-                                NSWorkspace.shared.open(URL(string: "https://tailscale.com/kb/1131/synology/")!)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                        guideStep(1, "在 NAS 接入 BinDrive 远程组网") {
+                            EmptyView()
                         }
-                        guideStep(2, "填入 NAS 的 Tailscale 地址") {
-                            if tailscaleTargetSaved {
+                        guideStep(2, "填入 NAS 的组网地址") {
+                            if tunnelTargetSaved {
                                 Text("已保存").font(.caption2).foregroundStyle(.green)
                             }
                         }
                         HStack(spacing: 6) {
-                            TextField("100.x.x.x:5001 或 主机.ts.net:5001", text: $tailscaleTargetDraft)
+                            TextField("例如 100.64.0.1:5001", text: $tunnelTargetDraft)
                                 .textFieldStyle(.roundedBorder)
                                 .font(.caption)
-                                .onSubmit(saveTailscaleTargetDraft)
-                            Button("保存", action: saveTailscaleTargetDraft)
+                                .onSubmit(saveTunnelTargetDraft)
+                            Button("保存", action: saveTunnelTargetDraft)
                                 .buttonStyle(.bordered)
                                 .controlSize(.mini)
                         }
                         .padding(.leading, 18)
-                        if tailscaleTargetRejected {
+                        if tunnelTargetRejected {
                             Text("格式应为「主机:端口」，例如 100.64.0.1:5001")
                                 .font(.caption2)
                                 .foregroundStyle(.red)
                                 .padding(.leading, 18)
                         }
-                        if model.tailscaleAuthorizationURL != nil {
+                        if model.tunnelAuthorizationURL != nil {
                             guideStep(3, "授权本机加入同一组网") {
-                                Button("去授权") { model.openTailscaleAuthorization() }
+                                Button("去授权") { model.openTunnelAuthorization() }
                                     .buttonStyle(.borderedProminent)
                                     .controlSize(.mini)
                             }
@@ -960,13 +959,13 @@ struct MenuContentView: View {
         }
     }
 
-    private func saveTailscaleTargetDraft() {
-        tailscaleTargetSaved = false
-        tailscaleTargetRejected = false
-        if model.saveTailscaleTarget(tailscaleTargetDraft) {
-            tailscaleTargetSaved = true
+    private func saveTunnelTargetDraft() {
+        tunnelTargetSaved = false
+        tunnelTargetRejected = false
+        if model.saveTunnelTarget(tunnelTargetDraft) {
+            tunnelTargetSaved = true
         } else {
-            tailscaleTargetRejected = true
+            tunnelTargetRejected = true
         }
     }
 
@@ -1868,7 +1867,7 @@ struct MenuContentView: View {
                 .foregroundStyle(.secondary)
             #else
             Button { UpdateCheckingModel.shared.checkForUpdatesNow() } label: {
-                Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
+                Label("查看源码更新", systemImage: "arrow.triangle.2.circlepath")
                     .font(.caption2)
             }
             .buttonStyle(.plain)
@@ -1876,7 +1875,7 @@ struct MenuContentView: View {
             .help("检查是否有新版本（官网分发，Sparkle 每日自动检查）")
             #endif
 
-            Button { NSWorkspace.shared.open(URL(string: "https://github.com/w3345137/BinDrive/#help")!) } label: {
+            Button { NSWorkspace.shared.open(URL(string: "https://github.com/w3345137/BinDrive/issues")!) } label: {
                 Label("帮助", systemImage: "questionmark.circle")
                     .font(.caption2)
             }
@@ -1941,7 +1940,7 @@ struct MenuContentView: View {
                 status("NAS 同步域", model.nasDomainEnabled)
                 status("全量云端占位基线", model.cloudOnlyBaselineReady)
                 metric("NAS 根目录", "\(model.nasRootItemCount.formatted()) 项")
-                metric("公网链路", model.tailscaleConnectionMessage)
+                metric("公网链路", model.tunnelConnectionMessage)
                 metric("覆盖恢复副本", model.recoveryCopyMessage)
                 if let path = model.preservedLegacyDataPath {
                     metric("已保全的旧域本地差异", path)

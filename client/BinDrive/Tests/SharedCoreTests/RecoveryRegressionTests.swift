@@ -36,6 +36,21 @@ final class RecoveryRegressionTests: XCTestCase {
         XCTAssertTrue(dashboard.contains { $0.id == failed && $0.status == .cancelled && $0.errorMessage == nil })
     }
 
+    func testDeferredDownloadRetainsHistoryAndRequeuesWithoutFailureBadge() async throws {
+        let (dir, store) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try await store.setUserAvailabilityPolicy(itemIDs: ["victim"], policy: .keepDownloaded)
+        let id = try await store.startTransfer(direction: .download, relativePath: "victim", totalBytes: 12, requestSource: .keepDownloaded)
+        try await store.deferDownloadTransfer(id: id, reason: "网络中断")
+        let rows = try await store.recentTransfers(direction: .download, limit: 5)
+        XCTAssertEqual(rows.first?.id, id)
+        XCTAssertEqual(rows.first?.isWaitingForRetry, true)
+        let summary = try await store.pendingTransferSummary()
+        XCTAssertEqual(summary.failedFiles, 0)
+        let badges = try await store.transfersForFileProviderBadges(includeCompleted: false)
+        XCTAssertTrue(badges.isEmpty)
+    }
+
     func testRetriedQueueReleaseConvergesPriorFailedActivityAndClearsOldIssues() async throws {
         let (dir, store) = try await fixture()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -757,6 +772,22 @@ final class RecoveryRegressionTests: XCTestCase {
         records = try await reopened.recentNamespaceActivities(limit: 10)
         XCTAssertEqual(records.first?.status, .failed)
         XCTAssertEqual(records.first?.errorMessage, "已改为下载到本地")
+    }
+
+    func testFinishedReleaseSurvivesTargetRemovalBeforeWorkerFinalizes() async throws {
+        let (dir, store) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try await store.setUserAvailabilityPolicy(itemIDs: ["victim"], policy: .cloudOnly)
+        let batch = try await store.releaseSpaceBatch(itemID: "victim")
+        let token = try XCTUnwrap(batch?.token)
+        let item = try await store.item(id: "victim")
+        try await store.markReleased(actionID: "victim", itemID: "victim", token: token)
+        try await store.applyRemoteDeletion(of: XCTUnwrap(item))
+        let complete = try await store.releaseSpaceIsComplete(itemID: "victim", token: token)
+        XCTAssertTrue(complete)
+        try await store.finishReleaseSpaceAction(itemID: "victim", token: token, failureCount: 0)
+        let records = try await store.recentNamespaceActivities(limit: 10)
+        XCTAssertEqual(records.first?.status, .completed)
     }
 
     func testTerminalReleaseFailureAppearsInActivity() async throws {

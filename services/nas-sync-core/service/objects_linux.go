@@ -34,7 +34,7 @@ func (h *Handler) serveObjects(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.URL.Path {
-	case "/v2/object-feed/head", "/v2/object-feed/snapshot", "/v2/object-feed/delta", "/v2/observe", "/v2/import", "/v2/object", "/v2/apply", "/v2/status", "/v2/content", "/v2/inventory", "/v2/refresh", "/v2/changes", "/v2/discovery-changes", "/v2/discovery-status", "/v2/baselines/observe", "/v2/baselines/import":
+	case "/v2/reader-list", "/v2/object-feed/head", "/v2/object-feed/snapshot", "/v2/object-feed/delta", "/v2/observe", "/v2/import", "/v2/object", "/v2/apply", "/v2/status", "/v2/content", "/v2/inventory", "/v2/refresh", "/v2/changes", "/v2/discovery-changes", "/v2/discovery-status", "/v2/baselines/observe", "/v2/baselines/import":
 	default:
 		http.NotFound(w, r)
 		return
@@ -51,10 +51,12 @@ func (h *Handler) serveObjects(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", 400)
 		return
 	}
-	if !h.authenticated(r, q.Client) {
+	principal, authorized := h.readPrincipal(r, q.Client)
+	if !authorized {
 		http.Error(w, "unauthorized", 401)
 		return
 	}
+	q.Client = principal
 	if h.Ledger == nil || h.Ledger.Health(r.Context(), q.Scope) != nil {
 		http.Error(w, "wrong scope", 403)
 		return
@@ -81,7 +83,7 @@ func (h *Handler) serveObjects(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "business writes disabled", 503)
 		return
 	}
-	if r.URL.Path != "/v2/inventory" && r.URL.Path != "/v2/changes" && r.URL.Path != "/v2/discovery-changes" && (q.Snapshot != "" || q.Offset != 0 || q.Limit != 0) {
+	if r.URL.Path != "/v2/reader-list" && r.URL.Path != "/v2/inventory" && r.URL.Path != "/v2/changes" && r.URL.Path != "/v2/discovery-changes" && (q.Snapshot != "" || q.Offset != 0 || q.Limit != 0) {
 		http.Error(w, "unexpected inventory fields", 400)
 		return
 	}
@@ -215,6 +217,12 @@ func (h *Handler) serveObjects(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		result, e = h.Objects.Changes(r.Context(), q.Client, q.After, q.Limit)
+	case "/v2/reader-list":
+		if q.Object != "" || q.Revision != "" || q.Import != nil || q.Mutation != nil {
+			http.Error(w, "invalid listing", 400)
+			return
+		}
+		result, e = h.Objects.ReaderInventory(r.Context(), q.Client, q.Path, q.Snapshot, q.Offset, q.Limit)
 	case "/v2/inventory":
 		if q.Import != nil || q.Mutation != nil || q.Object != "" || q.Revision != "" {
 			http.Error(w, "invalid inventory", 400)

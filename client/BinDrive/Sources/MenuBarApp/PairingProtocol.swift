@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 /// Only an expiring rendezvous and the Mac's public key appear in the QR code.
-/// NAS credentials and the optional Tailscale auth key travel inside an
+/// NAS credentials and the optional tunnel pre-auth key travel inside an
 /// authenticated ECDH/AES-GCM response over the local network.
 struct PairingInvitation: Codable {
     let bindrivePair: Int

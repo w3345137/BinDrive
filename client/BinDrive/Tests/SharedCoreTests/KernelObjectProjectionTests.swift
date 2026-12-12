@@ -167,6 +167,29 @@ final class KernelObjectProjectionTests: XCTestCase {
         }
         return (db, permit, url)
     }
+    func testCreateProjectionResolvesOnlyItsCurrentWarningBeforeFinderReply() async throws {
+        let (db, permit, url) = try await setup()
+        let id = try await db.startTransfer(direction: .upload, relativePath: "new", totalBytes: 0,
+            operationID: "finder-create:retry")
+        try await db.failTransfer(id: id, error: "previous failure")
+        let new = item(id: "new", parent: "root", path: "new", folder: true, revision: String(repeating: "b", count: 64))
+        let projected = state(new, sequence: 1)
+        do {
+            _ = try await db.applyKernelObject(projected, expectedRevision: "wrong", permit: permit, finderCreationRequestID: "retry")
+            XCTFail("Failed projection should roll back its warning update")
+        } catch {}
+        let before = try await db.pendingTransferSummary()
+        XCTAssertEqual(before.failedFiles, 1)
+        _ = try await db.applyKernelObject(projected, expectedRevision: nil, permit: permit, finderCreationRequestID: "retry")
+        // Read the committed state from a new connection before any callback acknowledgement.
+        let reader = try MetadataStore(databaseURL: url, readOnly: true)
+        let after = try await reader.pendingTransferSummary()
+        let history = try await reader.recentTransfers(direction: .upload, limit: 5)
+        XCTAssertEqual(after.failedFiles, 0)
+        XCTAssertEqual(history.first?.errorMessage, "previous failure")
+        XCTAssertEqual(history.first?.status, .failed)
+    }
+
     func testSHAOnlyCloudBaselineCanProjectAndConfirm() async throws {
         let (db, permit, _) = try await setup(cloudNamespace: true, shaOnly: true)
         let value = try await db.kernelObject(itemID: "file")
@@ -264,6 +287,24 @@ final class KernelObjectProjectionTests: XCTestCase {
         XCTAssertTrue(result.isDeleted)
         let stillAbsent = try await db.item(id: "file"); XCTAssertNil(stillAbsent)
     }
+    func testReleaseAfterDeletionRequiresCommittedIdentityAndPreservesHistory() async throws {
+        let (db, permit, _) = try await setup()
+        try await db.execute("INSERT INTO pending_release_space_actions(remote_id,updated_at) VALUES('file',42),('unknown',42)")
+        let existing = try await db.finishReleaseSpaceAction(itemID: "file", token: 42, failureCount: 0, onlyIfDeleted: true)
+        let unknown = try await db.finishReleaseSpaceAction(itemID: "unknown", token: 42, failureCount: 0, onlyIfDeleted: true)
+        XCTAssertFalse(existing); XCTAssertFalse(unknown)
+        let removed = item(id: "file", parent: "dir", path: "dir/file", folder: false,
+                           revision: String(repeating: "b", count: 64), deleted: true)
+        _ = try await db.applyKernelObject(state(removed, sequence: 2), expectedRevision: String(repeating: "a", count: 64),
+                                           deletedIDs: ["file"], permit: permit)
+        let stale = try await db.finishReleaseSpaceAction(itemID: "file", token: 41, failureCount: 0, onlyIfDeleted: true)
+        XCTAssertFalse(stale)
+        let finished = try await db.finishReleaseSpaceAction(itemID: "file", token: 42, failureCount: 0, onlyIfDeleted: true)
+        XCTAssertTrue(finished)
+        let records = try await db.recentNamespaceActivities(limit: 5)
+        XCTAssertTrue(records.contains { $0.relativePath == "dir/file" && $0.kind == .releaseSpace && $0.status == .completed })
+    }
+
     func testVerifiedDeletionInstallsMissingHeadsAtomically() async throws {
         let (db, permit, _) = try await setup(rootOnly: true)
         let base = String(repeating: "a", count: 64)

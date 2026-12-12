@@ -418,7 +418,7 @@ extension AppModel {
                         guard let material = try NASServicePairingStore.load(scopeID: service.newFileScopeID) else {
                             throw NASServiceError.invalidConfiguration
                         }
-                        let runtime = material.profile.transport == "lan" ? nil : try BinDriveTailscaleRuntimeStore.load()
+                        let runtime = material.profile.transport == "lan" ? nil : try BinDriveTunnelRuntimeStore.load()
                         let client = try material.routedClient(runtime: runtime, expectedScope: service.newFileScopeID)
                         let health = try await client.health(scopeID: service.newFileScopeID,
                             clientID: material.profile.clientID, expectedServiceID: material.profile.serviceID)

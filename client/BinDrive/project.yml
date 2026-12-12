@@ -12,7 +12,7 @@ settings:
     SWIFT_VERSION: "6.0"
     DEVELOPMENT_TEAM: YOUR_TEAM_ID
     CODE_SIGN_STYLE: Automatic
-    CURRENT_PROJECT_VERSION: 502
+    CURRENT_PROJECT_VERSION: 959
     MARKETING_VERSION: 0.1.0
   configs:
     Debug:
@@ -71,7 +71,6 @@ targets:
       - Sources/Authentication/NASKernelBaselineImporter.swift
       - Sources/Authentication/NASKernelObjectAdapter.swift
       - Sources/Authentication/LocalUploadBootstrapIdentity.swift
-      - Sources/Authentication/TailscaleAuthKeyMinter.swift
     dependencies:
       - target: BinDriveCore
       - package: BinDriveSyncKernel
@@ -195,7 +194,7 @@ targets:
       - Sources/MenuBarApp/NASRebuildImportScheduler.swift
       - Sources/MenuBarApp/NASOnboardingModel.swift
       - Sources/MenuBarApp/NASOnboardingView.swift
-      - Sources/MenuBarApp/TailscaleRecoveryPolicy.swift
+      - Sources/MenuBarApp/RemoteTunnelRecoveryPolicy.swift
       - Sources/MenuBarApp/NASMenuContentView.swift
       - Sources/MenuBarApp/MobilePairingQRView.swift
       - Sources/MenuBarApp/MobilePairingServer.swift
@@ -236,8 +235,6 @@ targets:
       - target: BinDriveAuth
       - target: BinDriveFileProvider
         embed: true
-      - framework: vendor/Sparkle.framework
-        embed: true
       - sdk: Carbon.framework
       - sdk: Security.framework
     info:
@@ -272,11 +269,6 @@ targets:
             UTTypeIconFile: BinDriveWarningBadge.icns
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
-        # Sparkle 自动更新。私钥在本机登录钥匙串（Sparkle EdDSA），公钥见下；
-        # appcast 由 scripts/package-release.sh 生成并上传到官网。
-        SUFeedURL: "https://example.com/bindrive/appcast.xml"
-        SUPublicEDKey: "YOUR_SPARKLE_PUBLIC_ED_KEY"
-        SUScheduledCheckInterval: 86400
         LSUIElement: true
         NSHumanReadableCopyright: "Copyright © 2026 WorkBuddy"
     entitlements:
@@ -293,9 +285,6 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: "com.workbuddy.bindrive$(BINDRIVE_ID_SUFFIX)"
         PRODUCT_NAME: BinDrive
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        FRAMEWORK_SEARCH_PATHS:
-          - $(inherited)
-          - $(SRCROOT)/vendor
     postBuildScripts:
       - name: Embed signed network helpers
         script: |
@@ -353,9 +342,6 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.workbuddy.bindrive.app-tests
         GENERATE_INFOPLIST_FILE: YES
-        FRAMEWORK_SEARCH_PATHS:
-          - $(inherited)
-          - $(SRCROOT)/vendor
 
 schemes:
   BinDrive:

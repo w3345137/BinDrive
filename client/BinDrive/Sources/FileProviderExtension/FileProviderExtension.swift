@@ -48,47 +48,107 @@ actor FileProviderFetchFlightCoordinator {
     struct Key: Hashable, Sendable {
         let itemID: String
         let versionKey: String
+
+        static func forRequest(_ record: RemoteDriveItem, rootID: String, requested: Data?, requestID: UUID) throws -> Self {
+            let available = FileProviderItem.remote(record, rootID: rootID).itemVersion.contentVersion
+            if let requested, requested != available {
+                throw NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.versionNoLongerAvailable.rawValue)
+            }
+            let tag = record.cTag ?? record.eTag
+            return Self(itemID: record.id, versionKey: tag.flatMap { $0.isEmpty ? nil : $0 } ?? requestID.uuidString)
+        }
+    }
+
+    struct Delivery: Sendable {
+        let url: URL
+        let outcome: Outcome
+    }
+
+    /// One body can serve several Finder requests. Settle it exactly once on
+    /// the first accepted delivery, or defer it if every request was cancelled.
+    actor Outcome {
+        private var remaining: Int
+        private let settle: @Sendable (Bool) async -> Void
+        init(requests: Int, settle: @escaping @Sendable (Bool) async -> Void) {
+            remaining = requests
+            self.settle = settle
+        }
+        func delivered(_ accepted: Bool) async {
+            guard remaining > 0 else { return }
+            remaining = accepted ? 0 : remaining - 1
+            if remaining == 0 { await settle(accepted) }
+        }
     }
 
     struct Waiter {
         let destinationURL: URL
-        let continuation: CheckedContinuation<URL, Error>
+        let continuation: CheckedContinuation<Delivery, Error>
     }
 
     enum Role {
         case leader
-        case follower(URL)
+        case follower(Delivery)
     }
 
-    private var inFlight: [Key: [Waiter]] = [:]
+    private struct Flight {
+        let owner: UUID
+        var waiters: [UUID: Waiter] = [:]
+        var cancelWhenUnused: (@Sendable () -> Void)?
+    }
+    private var inFlight: [Key: Flight] = [:]
 
-    func join(key: Key, destinationURL: URL) async throws -> Role {
-        if inFlight[key] == nil {
-            inFlight[key] = []
+    func join(key: Key, destinationURL: URL, requestID: UUID = UUID()) async throws -> Role {
+        try Task.checkCancellation()
+        guard inFlight[key] != nil else {
+            inFlight[key] = Flight(owner: requestID)
             return .leader
         }
-        let cloned = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
-            inFlight[key, default: []].append(Waiter(destinationURL: destinationURL, continuation: continuation))
+        let delivery: Delivery = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                inFlight[key]?.waiters[requestID] = Waiter(destinationURL: destinationURL, continuation: continuation)
+            }
+        } onCancel: {
+            Task { await self.removeWaiter(requestID, key: key) }
         }
-        return .follower(cloned)
+        return .follower(delivery)
     }
 
-    func finishSuccess(key: Key, sourceURL: URL) {
-        guard let waiters = inFlight.removeValue(forKey: key) else { return }
-        for waiter in waiters {
-            do {
-                try? FileManager.default.removeItem(at: waiter.destinationURL)
-                try FileManager.default.copyItem(at: sourceURL, to: waiter.destinationURL)
-                waiter.continuation.resume(returning: waiter.destinationURL)
-            } catch {
-                waiter.continuation.resume(throwing: error)
+    private func removeWaiter(_ id: UUID, key: Key) {
+        guard let waiter = inFlight[key]?.waiters.removeValue(forKey: id) else { return }
+        waiter.continuation.resume(throwing: CancellationError())
+        if let flight = inFlight[key], flight.waiters.isEmpty { flight.cancelWhenUnused?() }
+    }
+
+    func cancelRequest(_ id: UUID, cancelTask: @escaping @Sendable () -> Void) {
+        if let key = inFlight.first(where: { $0.value.owner == id && !$0.value.waiters.isEmpty })?.key {
+            inFlight[key]?.cancelWhenUnused = cancelTask
+        } else {
+            cancelTask()
+        }
+    }
+
+    func finishSuccess(key: Key, sourceURL: URL, settle: @escaping @Sendable (Bool) async -> Void) -> Outcome {
+        var copies: [Waiter] = []
+        if let flight = inFlight.removeValue(forKey: key) {
+            for waiter in flight.waiters.values {
+                do {
+                    try FileManager.default.copyItem(at: sourceURL, to: waiter.destinationURL)
+                    copies.append(waiter)
+                } catch {
+                    waiter.continuation.resume(throwing: error)
+                }
             }
         }
+        let outcome = Outcome(requests: 1 + copies.count, settle: settle)
+        for waiter in copies {
+            waiter.continuation.resume(returning: Delivery(url: waiter.destinationURL, outcome: outcome))
+        }
+        return outcome
     }
 
     func finishFailure(key: Key, error: Error) {
-        guard let waiters = inFlight.removeValue(forKey: key) else { return }
-        for waiter in waiters {
+        guard let flight = inFlight.removeValue(forKey: key) else { return }
+        for waiter in flight.waiters.values {
             waiter.continuation.resume(throwing: error)
         }
     }
@@ -273,11 +333,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
     private func missingIndexedItemError(store: MetadataStore, identifier: String) async throws -> Error {
         let rebuildActive = try await store.rebuildCatalogContext() != nil
-        let tombstone = try await store.kernelObject(itemID: identifier)
-        let owner = try await store.kernelCatalogOwner()
-        let verifiedDeletion = tombstone?.owner == owner && owner != nil &&
-            tombstone?.item.id == identifier && tombstone?.item.isDeleted == true &&
-            tombstone?.operationID != nil && (tombstone?.sequence ?? 0) > 0
+        let verifiedDeletion = try await store.hasCommittedDeletion(itemID: identifier)
         return NASProviderErrorPolicy.missingCatalogItem(rebuildActive: rebuildActive, hasVerifiedTombstone: verifiedDeletion)
     }
 
@@ -444,11 +500,15 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                      request: request, completionHandler: completionHandler)
     }
 
+    static let kernelSessionOpenRetryDelays: [Duration] = [
+        .milliseconds(500), .milliseconds(1_500), .milliseconds(3_000), .milliseconds(5_000)
+    ]
+
     private static func openKernelSessionForDownload(
         store: MetadataStore,
         scopeID: String
     ) async throws -> NASKernelSession {
-        let retryDelays: [Duration] = [.milliseconds(500), .milliseconds(1_500)]
+        let retryDelays = kernelSessionOpenRetryDelays
         var attempt = 0
         while true {
             try Task.checkCancellation()
@@ -478,6 +538,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             completion.value(nil, nil, providerError(.notAuthenticated))
             return progress
         }
+        let fetchRequestID = UUID()
         let requestedContentVersion = requestedVersion?.contentVersion
         let existingContentVersion = existingVersion?.contentVersion
         let task = Task {
@@ -499,20 +560,16 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     throw try await self.missingIndexedItemError(store: store, identifier: itemIdentifier.rawValue)
                 }
                 guard !indexedRecord.isFolder else { throw providerError(.cannotSynchronize) }
+                // Cached system requests can outlive the enumeration that hid these files.
+                if NASUploadPolicy.keepsLocalOnly(name: indexedRecord.name, isFolder: false) {
+                    completion.value(nil, nil, providerError(.excludedFromSync))
+                    return
+                }
                 guard try await store.unclaimedRebuildItemIDs([indexedRecord.id]).isEmpty else {
                     throw NASProviderErrorPolicy.map(KernelError.notReady)
                 }
                 requestSource = DownloadRequestSource.classify(isSystem: request.isSystemRequest,
                     isFileViewer: request.isFileViewerRequest, keepDownloaded: indexedRecord.availabilityPolicy == .keepDownloaded)
-                stage = "等待下载名额"
-                NSLog("BinDrive download admission item=%@ source=%@", indexedRecord.id, requestSource.rawValue)
-                try await DownloadAdmissionController.shared.acquire(userInitiated:
-                    DownloadRequestSource.isForeground(isSystem: request.isSystemRequest,
-                        isFileViewer: request.isFileViewerRequest,
-                        keepDownloaded: indexedRecord.availabilityPolicy == .keepDownloaded,
-                        executable: request.requestingExecutable?.lastPathComponent),
-                    deferBackgroundWhenBusy: true)
-                admissionAcquired = true
                 stage = "准备对象版本"
                 var openedKernelSession: NASKernelSession?
                 let record: RemoteDriveItem
@@ -531,11 +588,6 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     openedKernelSession = kernel
                     let verified = try await kernel.prepareNamespaceObject(nativeID: indexedRecord.id, root: root)
                     await signalTransferState(for: verified)
-                    if let requestedContentVersion {
-                        guard requestedContentVersion == FileProviderItem.remote(verified, rootID: rootID).itemVersion.contentVersion else {
-                            throw providerError(.versionNoLongerAvailable)
-                        }
-                    }
                     record = verified
                 } else {
                     record = indexedRecord
@@ -582,22 +634,44 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     .appendingPathComponent("bindrive-\(UUID().uuidString)")
                 destination = temporary
                 try Task.checkCancellation()
-                let versionKey = record.cTag ?? record.eTag ?? "remote-\(record.size)"
-                let key = FileProviderFetchFlightCoordinator.Key(itemID: record.id, versionKey: versionKey)
-                let role = try await FileProviderFetchFlightCoordinator.shared.join(key: key, destinationURL: temporary)
-                if case .follower(let sharedURL) = role {
-                    await DownloadAdmissionController.shared.finish(error: nil)
-                    admissionAcquired = false
-                    FileOperationProgress.completeDownload(progress, totalBytes: record.size)
-                    completion.value(
-                        sharedURL,
-                        try await makeFileProviderItem(record, rootID: rootID, nativeResponseReady: false),
-                        nil
-                    )
+                let contentVersion = FileProviderItem.remote(record, rootID: rootID).itemVersion.contentVersion
+                // Finder gets the same current catalog metadata as directory enumeration.
+                // A kernel receipt authenticates the bytes, not the current local pin policy.
+                func deliveryItem(nativeResponseReady: Bool) async throws -> FileProviderItem {
+                    guard let current = try await store.item(id: record.id), !current.isDeleted else {
+                        throw try await self.missingIndexedItemError(store: store, identifier: record.id)
+                    }
+                    let item = try await self.makeFileProviderItem(current, rootID: rootID, nativeResponseReady: nativeResponseReady)
+                    guard item.itemVersion.contentVersion == contentVersion else { throw providerError(.versionNoLongerAvailable) }
+                    return item
+                }
+                let key = try FileProviderFetchFlightCoordinator.Key.forRequest(record, rootID: rootID, requested: requestedContentVersion, requestID: fetchRequestID)
+                let role = try await FileProviderFetchFlightCoordinator.shared.join(key: key, destinationURL: temporary, requestID: fetchRequestID)
+                if case .follower(let delivery) = role {
+                    do {
+                        try Task.checkCancellation()
+                        let item = try await deliveryItem(nativeResponseReady: false)
+                        let accepted = completion.value(delivery.url, item, nil)
+                        if accepted { FileOperationProgress.completeDownload(progress, totalBytes: record.size) }
+                        else { try? FileManager.default.removeItem(at: delivery.url) }
+                        await delivery.outcome.delivered(accepted)
+                    } catch {
+                        await delivery.outcome.delivered(false)
+                        throw error
+                    }
                     return
                 }
                 flightKey = key
                 isFlightLeader = true
+                stage = "等待下载名额"
+                NSLog("BinDrive download admission item=%@ source=%@", record.id, requestSource.rawValue)
+                try await DownloadAdmissionController.shared.acquire(userInitiated:
+                    DownloadRequestSource.isForeground(isSystem: request.isSystemRequest,
+                        isFileViewer: request.isFileViewerRequest,
+                        keepDownloaded: record.availabilityPolicy == .keepDownloaded,
+                        executable: request.requestingExecutable?.lastPathComponent),
+                    deferBackgroundWhenBusy: true)
+                admissionAcquired = true
                 var stageStart = Date()
                 var stages: [String] = []
                 func markStage(_ name: String) {
@@ -611,7 +685,6 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     totalBytes: record.size,
                     requestSource: requestSource
                 )
-                await signalTransferState(for: record)
                 let activeTransferID = transferID
                 hydrationAttempt = try await store.beginHydrationAttempt(for: record)
                 let activeHydrationAttempt = hydrationAttempt
@@ -647,11 +720,6 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 let kernelObject = try await store.kernelObject(itemID: record.id)
                 if kernelProjection != nil || kernelObject != nil {
                     stage = "内核指定版本下载"
-                    if let requestedContentVersion {
-                        guard requestedContentVersion == FileProviderItem.remote(record, rootID: rootID).itemVersion.contentVersion else {
-                            throw providerError(.versionNoLongerAvailable)
-                        }
-                    }
                     let kernel: NASKernelSession
                     if let existing = openedKernelSession {
                         kernel = existing
@@ -677,11 +745,6 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 }
                 guard fresh.hasSameRemoteVersion(as: record), fresh.cTag == record.cTag,
                       fresh.size == record.size else { throw providerError(.versionNoLongerAvailable) }
-                if let requestedContentVersion {
-                    let available = try await makeFileProviderItem(record, rootID: rootID).itemVersion
-                    guard requestedContentVersion == available.contentVersion else { throw providerError(.versionNoLongerAvailable) }
-                }
-
                 markStage("preflight")
                 stage = "传输文件正文"
                 if let existingContents, let existingContentVersion, record.contentFingerprint != nil,
@@ -733,31 +796,31 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 }
                 }
                 try Task.checkCancellation()
-                if let activeHydrationAttempt {
-                    await HydrationProgressCoalescer.shared.complete(
-                        attempt: activeHydrationAttempt, bytes: record.size, store: store)
-                }
-                if let transferID {
-                    try? await store.completeTransfer(id: transferID, transferredBytes: record.size)
-                }
-                await signalTransferState(for: record)
+                stage = "向 Finder 交付文件"
+                let deliveredItem = try await deliveryItem(nativeResponseReady: kernelDownload != nil)
+                try Task.checkCancellation()
                 await DownloadAdmissionController.shared.finish(error: nil)
                 admissionAcquired = false
-                markStage("commit")
+                markStage("ready")
                 NSLog("BinDrive download timing bytes=%lld reused=%d %@", record.size, reused ? 1 : 0, stages.joined(separator: " "))
-                FileOperationProgress.completeDownload(progress, totalBytes: record.size)
-                if isFlightLeader, let flightKey {
-                    await FileProviderFetchFlightCoordinator.shared.finishSuccess(key: flightKey, sourceURL: temporary)
-                    isFlightLeader = false
+                let result = await FileProviderFetchFlightCoordinator.shared.finishSuccess(key: key, sourceURL: temporary) {
+                    [kernelDownload, kernelDownloadSession, size = record.size] accepted in
+                    if accepted {
+                        if let activeHydrationAttempt {
+                            await HydrationProgressCoalescer.shared.complete(attempt: activeHydrationAttempt, bytes: size, store: store)
+                        }
+                        if let activeTransferID { try? await store.completeTransfer(id: activeTransferID, transferredBytes: size) }
+                        if let kernelDownload, let kernelDownloadSession { try? await kernelDownloadSession.delivered(kernelDownload) }
+                    } else {
+                        if let activeHydrationAttempt { await HydrationProgressCoalescer.shared.deferAttempt(activeHydrationAttempt, store: store) }
+                        if let activeTransferID { try? await store.failTransfer(id: activeTransferID, error: CancellationError()) }
+                    }
                 }
-                completion.value(
-                    temporary,
-                    // The temporary bytes were validated against this snapshot.
-                    // A later canonical update must never label v1 bytes as v2.
-                    try await makeFileProviderItem(kernelDownload?.item ?? record, rootID: rootID, nativeResponseReady: kernelDownload != nil),
-                    nil
-                )
-                if let kernelDownload, let kernelDownloadSession { try? await kernelDownloadSession.delivered(kernelDownload) }
+                isFlightLeader = false
+                let accepted = completion.value(temporary, deliveredItem, nil)
+                if accepted { FileOperationProgress.completeDownload(progress, totalBytes: record.size) }
+                else { try? FileManager.default.removeItem(at: temporary) }
+                await result.delivered(accepted)
             } catch {
                 if isFlightLeader, let flightKey {
                     await FileProviderFetchFlightCoordinator.shared.finishFailure(key: flightKey, error: error)
@@ -769,7 +832,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     // lane is not a failed file or a disconnected NAS.
                     if admissionAcquired { await DownloadAdmissionController.shared.finish(error: CancellationError()) }
                     if let destination { try? FileManager.default.removeItem(at: destination) }
-                    if let hydrationAttempt { _ = try? await store.deferHydrationAttempt(hydrationAttempt) }
+                    if let hydrationAttempt { await HydrationProgressCoalescer.shared.deferAttempt(hydrationAttempt, store: store) }
                     if let transferID { try? await store.failTransfer(id: transferID, error: CancellationError()) }
                     NSLog("BinDrive background content deferred before HTTP; system fetch job released")
                     completion.value(nil, nil, NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError))
@@ -784,27 +847,26 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     admissionAcquired = false
                 }
                 if let destination { try? FileManager.default.removeItem(at: destination) }
+                let mapped = fileProviderErrorForExtension(error) as NSError
+                let waiting = NASProviderErrorPolicy.downloadWaitsForConnection(mapped)
+                let cancelled = NASProviderErrorPolicy.downloadWasCancelled(mapped)
                 if let hydrationAttempt {
-                    await HydrationProgressCoalescer.shared.fail(
-                        attempt: hydrationAttempt, error: error.localizedDescription, store: store)
-                }
-                if let transferID {
-                    if error is CancellationError {
-                        try? await store.failTransfer(id: transferID, error: error)
+                    if waiting || cancelled {
+                        await HydrationProgressCoalescer.shared.deferAttempt(hydrationAttempt, store: store)
                     } else {
-                        try? await store.failTransfer(id: transferID,
-                            error: NSError(domain: failure.domain, code: failure.code, userInfo: [
-                                NSLocalizedDescriptionKey: "\(stage)失败：\(error.localizedDescription)",
-                                NSUnderlyingErrorKey: error
-                            ]))
+                        await HydrationProgressCoalescer.shared.fail(attempt: hydrationAttempt, error: error.localizedDescription, store: store)
                     }
                 }
-                let mappedFailure = fileProviderErrorForExtension(error) as NSError
-                if let transferID, mappedFailure.domain == NSFileProviderErrorDomain,
-                   mappedFailure.code == NSFileProviderError.serverUnreachable.rawValue {
-                    try? await store.markRetryableTransportFailure(transferID: transferID)
+                if let transferID {
+                    if waiting {
+                        try? await store.deferDownloadTransfer(id: transferID, reason: error.localizedDescription)
+                    } else if cancelled {
+                        try? await store.failTransfer(id: transferID, error: mapped)
+                    } else {
+                        try? await store.failTransfer(id: transferID, error: "\(stage)失败：\(error.localizedDescription)")
+                    }
                 }
-                if let record = try? await store.item(id: itemIdentifier.rawValue) {
+                if !waiting && !cancelled, let record = try? await store.item(id: itemIdentifier.rawValue) {
                     await signalTransferState(for: record)
                 }
                 if case SynologyNASError.versionConflict = error {
@@ -814,7 +876,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 }
             }
         }
-        progress.cancellationHandler = { task.cancel() }
+        progress.cancellationHandler = {
+            guard completion.value(nil, nil, NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)) else { return }
+            Task { await FileProviderFetchFlightCoordinator.shared.cancelRequest(fetchRequestID) { task.cancel() } }
+        }
         return progress
     }
 
@@ -987,9 +1052,29 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             var kernelStage = "setup"
             do {
                 Self.reconciliationLog.notice("create stage=license trace=\(trace, privacy: .public)")
-                try await requireSyncRunning()
-                if try SyncWriterFence.production().state().mode == .kernel {
+                let writer = try await mutationWriter(store)
+                defer { withExtendedLifetime(writer) {} }
+                if writer.state.mode == .kernel {
                     guard let nasService, let rootID = try await store.rootID() else { throw providerError(.notAuthenticated) }
+                    if itemTemplate.parentItemIdentifier == .trashContainer, itemTemplate.contentType == .folder, url == nil {
+                        let requestID = itemTemplate.itemIdentifier.rawValue
+                        guard RebuildSourceIdentity.temporaryDirectoryFileID(requestID) != nil else { throw KernelError.notReady }
+                        let prior = try await NASKernelSession.priorDirectoryCreation(requestID: requestID, scopeID: nasService.newFileScopeID, catalog: store)
+                        switch prior {
+                        case .published(let item):
+                            let response = try await makeFileProviderItem(item, rootID: rootID)
+                            try await store.resolveFinderCreationFailure(requestID: requestID)
+                            completion.value(response, [], false, nil)
+                        case .unknown, .deleted:
+                            if case .unknown = prior, options.contains(.mayAlreadyExist) || options.contains(.deletionConflicted) {
+                                throw KernelError.notReady
+                            }
+                            try await store.resolveFinderCreationFailure(requestID: requestID)
+                            completion.value(nil, fields, false, providerError(.excludedFromSync))
+                        }
+                        progressBox.value.completedUnitCount = 1
+                        return
+                    }
                     let parentID = itemTemplate.parentItemIdentifier == .rootContainer ? rootID : itemTemplate.parentItemIdentifier.rawValue
                     if itemTemplate.itemIdentifier.rawValue.hasPrefix("__fp/fs/"),
                        itemTemplate.contentType?.conforms(to: .symbolicLink) == true,
@@ -1000,175 +1085,16 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     }
                     guard let manager = NSFileProviderManager(for: domain) else { throw providerError(.notAuthenticated) }
                     kernelStage = "rootURL"
-                    let root: URL = try await BoundedValueCallback<URL>.wait(seconds: 5) { callback in
-                        manager.getUserVisibleURL(for: .rootContainer, completionHandler: callback)
-                    }
+                    let root = try await localGenerationRoot()
                     let scoped = root.startAccessingSecurityScopedResource()
                     defer { if scoped { root.stopAccessingSecurityScopedResource() } }
                     kernelStage = "openKernel"
-                    let kernel = try await NASKernelSession.open(catalog: store, scopeID: nasService.newFileScopeID, role: .nativeCallback, root: root)
-                    if NASKernelSession.provisionalReimportEnabled, kernel.hasRebuildImportPlan,
-                       options.contains(.mayAlreadyExist) {
-                        kernelStage = "provisionalPreflight"
-                        guard !options.contains(.deletionConflicted),
-                              itemTemplate.parentItemIdentifier != .trashContainer,
-                              itemTemplate.parentItemIdentifier != .workingSet,
-                              !(itemTemplate.parentItemIdentifier == .rootContainer && itemTemplate.filename == ".Trash") else { throw KernelError.notReady }
-                        let requestID = itemTemplate.itemIdentifier.rawValue
-                        let body: RebuildProvisionalReservation.Body = itemTemplate.contentType == .folder ? .directory : (url == nil ? .dataless : .protectedFile)
-                        if body == .directory, url != nil { throw KernelError.conflict }
-                        // Validate the entire system template before consuming
-                        // a capture slot. The real payload is captured below.
-                        let dummy: KernelNativePayload? = body == .protectedFile ? .init(id: "preflight", requestID: requestID,
-                            captureID: "preflight", sha256: String(repeating: "0", count: 64), md5: String(repeating: "0", count: 32),
-                            byteCount: (itemTemplate.documentSize ?? nil)?.int64Value ?? 0) : nil
-                        _ = try RebuildProvisionalTemplate.capture(itemTemplate, fields: fields, body: body, payload: dummy, policy: nil)
-                        let journal = try await NASKernelSession.openProvisionalJournal(catalog: store, scopeID: nasService.newFileScopeID,
-                            domainID: domain.identifier.rawValue, backingStoreIdentity: domain.backingStoreIdentity)
-                        let requestLock = try await journal.acquireRequestLock(requestID: requestID)
-                        defer { withExtendedLifetime(requestLock) {} }
-                        let parent = itemTemplate.parentItemIdentifier.rawValue
-                        if itemTemplate.parentItemIdentifier != .rootContainer {
-                            if parent.hasPrefix(RebuildProvisionalStore.providerIDPrefix) {
-                                guard let reservedParent = try await journal.reservation(provisionalID: parent), reservedParent.body == .directory else { throw KernelError.notReady }
-                            } else {
-                                guard let currentParent = try await store.item(id: parent), currentParent.isFolder, !currentParent.isDeleted,
-                                      try await store.unclaimedRebuildItemIDs([parent]).isEmpty else { throw KernelError.notReady }
-                            }
-                        }
-                        let payload: KernelNativePayload?
-                        if let url {
-                            kernelStage = "provisionalCapture"
-                            payload = try await kernel.protectProvisional(contents: url, requestID: requestID, journal: journal,
-                                root: root, backingStoreIdentity: domain.backingStoreIdentity, lock: requestLock)
-                        } else { payload = nil }
-                        let template = try RebuildProvisionalTemplate.capture(itemTemplate, fields: fields, body: body, payload: payload, policy: nil)
-                        let reservation = try await kernel.reserveProvisional(requestID: requestID, parentID: parent,
-                            name: itemTemplate.filename, body: body, payload: payload, template: template.encoded(), journal: journal,
-                            root: root, backingStoreIdentity: domain.backingStoreIdentity, lock: requestLock)
-                        let item = try RebuildProvisionalItem(reservation: reservation)
-                        try await journal.preparePresentation(requestID: requestID, contentVersion: item.itemVersion.contentVersion,
-                                                              metadataVersion: item.itemVersion.metadataVersion)
-                        try Task.checkCancellation()
-                        let replied = try requestLock.withVerifiedLock(requestID: requestID) {
-                            completion.value(item, item.pendingFields, false, nil)
-                        }
-                        if replied { progressBox.value.completedUnitCount = 1 }
-                        return
-                    }
-                    if case let .reconcile(allowRemoval) = RebuildCreateRoute.select(hasPlan: kernel.hasRebuildImportPlan,
-                        mayAlreadyExist: options.contains(.mayAlreadyExist)) {
-                        kernelStage = "lookupParent"
-                        guard let parent = try await store.item(id: parentID) else {
-                            let systemContainer = itemTemplate.parentItemIdentifier == .rootContainer ||
-                                itemTemplate.parentItemIdentifier == .trashContainer ||
-                                itemTemplate.parentItemIdentifier == .workingSet
-                            let known: Bool
-                            do { known = try await kernel.isKnownRebuildParent(parentID) }
-                            catch {
-                                if let count = Self.rebuildSourceResolver.sampledCount("missingParentLookupFailed") {
-                                    let failure = error as NSError
-                                    Self.reconciliationLog.notice("missing parent event=lookupFailed count=\(count, privacy: .public) domain=\(failure.domain, privacy: .public) code=\(failure.code)")
-                                }
-                                throw error
-                            }
-                            let reason: String
-                            if itemTemplate.parentItemIdentifier == .trashContainer { reason = "trash" }
-                            else if itemTemplate.parentItemIdentifier == .rootContainer { reason = "root" }
-                            else if itemTemplate.parentItemIdentifier == .workingSet { reason = "workingSet" }
-                            else { reason = known ? "known" : "unknown" }
-                            if let count = Self.rebuildSourceResolver.sampledCount("missingParent-" + reason) {
-                                Self.reconciliationLog.notice("missing parent event=\(reason, privacy: .public) count=\(count, privacy: .public)")
-                            }
-                            if !systemContainer, !known, allowRemoval, itemTemplate.contentType != .folder, url == nil {
-                                let documentKey = RebuildDocumentIDCorrelation.Key(domain: domain.identifier.rawValue, rootPath: root.standardizedFileURL.path)
-                                let directoryKey = RebuildDirectoryIDCorrelation.Key(domain: domain.identifier.rawValue, rootPath: root.standardizedFileURL.path)
-                                let correlationValid: @Sendable () -> Bool = {
-                                    Self.rebuildDocumentCorrelation.allowsExisting(key: documentKey) &&
-                                    Self.rebuildDirectoryCorrelation.allowsExisting(key: directoryKey)
-                                }
-                                if correlationValid(), let source = try await kernel.resolveApprovedOrphanInMissingParent(
-                                    requestID: itemTemplate.itemIdentifier.rawValue, parentID: parentID, root: root, correlationValid: correlationValid) {
-                                    kernelStage = "missingParentRecovery"
-                                    try await kernel.recoverApprovedOrphanInMissingParent(sourceProof: source,
-                                        requestID: itemTemplate.itemIdentifier.rawValue, parentID: parentID, root: root,
-                                        backingStoreIdentity: domain.backingStoreIdentity,
-                                        tagData: fields.contains(.tagData) ? (itemTemplate.tagData ?? nil) : nil,
-                                        correlationValid: correlationValid)
-                                    completion.value(nil, [], false, nil)
-                                    progressBox.value.completedUnitCount = 1
-                                    return
-                                }
-                            }
-                            if RebuildMissingParentRoute.shouldRequestParentCreation(isSystemContainer: systemContainer, knownToRebuild: known) {
-                                // In the create callback this asks the system to
-                                // create the missing parent before retrying the child.
-                                missingParentNeedsCreation = true
-                                throw NSError.fileProviderErrorForNonExistentItem(withIdentifier: itemTemplate.parentItemIdentifier)
-                            }
-                            throw KernelError.notReady
-                        }
-                        guard parent.isFolder, !parent.isDeleted else { throw KernelError.conflict }
-                        let hintedPath = [parent.isRoot ? "" : parent.relativePath, itemTemplate.filename]
-                            .filter { !$0.isEmpty }.joined(separator: "/")
-                        if RebuildSourceIdentity.isSystemTrashPath(hintedPath) {
-                            // Do not occupy a scarce unresolved system URL
-                            // slot for the separate system trash namespace.
-                            // The kernel independently rechecks the real path.
-                            kernelStage = "systemTrashBoundary"
-                            throw KernelError.notReady
-                        }
-                        // A collision can make the template's intended name
-                        // differ from the actual source on disk. Resolve the
-                        // native request itself after the native callback has
-                        // returned, then recheck its physical generation.
-                        kernelStage = "sourceURL"
-                        let requestID = itemTemplate.itemIdentifier.rawValue
-                        guard let sourceProof = await rebuildResolvedSource(manager: manager, root: root, parentID: parentID,
-                            parentPath: parent.relativePath, ownerRequestID: requestID, lookupID: requestID, fields: fields, completion: completion,
-                            kernel: kernel, allowReviewedOrphanFallback: itemTemplate.contentType != .folder && (allowRemoval || url != nil), hasContents: url != nil,
-                            reviewedDirectoryName: allowRemoval && itemTemplate.contentType == .folder && url == nil ? itemTemplate.filename : nil) else { return }
-                        if sourceProof.documentIDRequiresCorrelation {
-                            let correlationKey = RebuildDocumentIDCorrelation.Key(domain: domain.identifier.rawValue, rootPath: root.standardizedFileURL.path)
-                            guard Self.rebuildDocumentCorrelation.allowsExisting(key: correlationKey) else { throw KernelError.notReady }
-                        }
-                        if sourceProof.verifiedDirectoryFileID != nil {
-                            let correlationKey = RebuildDirectoryIDCorrelation.Key(domain: domain.identifier.rawValue, rootPath: root.standardizedFileURL.path)
-                            guard Self.rebuildDirectoryCorrelation.allowsExisting(key: correlationKey) else { throw KernelError.notReady }
-                        }
-                        let sourceURL = sourceProof.sourceURL
-                        guard let effectiveName = RebuildSourceIdentity.callbackSourceName(root: root, parentRelativePath: parent.relativePath, source: sourceURL) else { throw KernelError.conflict }
-                        if NASUploadPolicy.keepsLocalOnly(name: effectiveName, isFolder: itemTemplate.contentType == .folder) {
-                            throw providerError(.excludedFromSync)
-                        }
-                        var existingCandidateURL: URL?
-                        kernelStage = "candidateURL"
-                        if let candidate = try await store.item(parentID: parentID, name: effectiveName),
-                           try await kernel.requiresReimportCandidateURL(parentID: parentID, name: effectiveName, root: root) {
-                            // A previously claimed ID may only be adopted if
-                            // both system URLs resolve to this same source.
-                            guard let existingProof = await rebuildResolvedSource(manager: manager, root: root, parentID: parentID,
-                                parentPath: parent.relativePath, ownerRequestID: requestID, lookupID: candidate.id, fields: fields, completion: completion, kernel: kernel) else { return }
-                            existingCandidateURL = existingProof.sourceURL
-                        }
-                        kernelStage = "reimport"
-                        let ready = try await kernel.reimportCallback(contents: url, sourceURL: sourceURL, sourceProof: sourceProof, existingCandidateURL: existingCandidateURL, requestID: requestID,
-                            parentID: parentID, name: effectiveName, isFolder: itemTemplate.contentType == .folder,
-                            root: root, backingStoreIdentity: domain.backingStoreIdentity, allowMissingPlaceholderRemoval: allowRemoval,
-                            tagData: fields.contains(.tagData) ? (itemTemplate.tagData ?? nil) : nil,
-                            isDocumentCorrelationValid: { Self.rebuildDocumentCorrelation.allowsExisting(key: .init(domain: self.domain.identifier.rawValue, rootPath: root.standardizedFileURL.path)) },
-                            isDirectoryCorrelationValid: { Self.rebuildDirectoryCorrelation.allowsExisting(key: .init(domain: self.domain.identifier.rawValue, rootPath: root.standardizedFileURL.path)) })
-                        let replied: Bool
-                        if let item = ready.item {
-                            replied = completion.value(try await makeFileProviderItem(item, rootID: rootID, activity: .idle,
-                                nativeResponseReady: true, locallyCompleteOverride: ready.hasLocalBody), [], false, nil)
-                        } else {
-                            replied = completion.value(nil, [], false, nil)
-                        }
-                        guard replied else { return }
-                        progressBox.value.completedUnitCount = 1
-                        try? await kernel.deliveredReimport(ready)
-                        await signalTransferState(parentID: parentID)
+                    let kernel = try await NASKernelSession.open(catalog: store, scopeID: nasService.newFileScopeID, role: .nativeCallback, root: root, writer: writer)
+                    if kernel.hasRebuildImportPlan {
+                        try await reconcileImportCreation(kernel: kernel, store: store, manager: manager, nasService: nasService,
+                            root: root, rootID: rootID, parentID: parentID, itemTemplate: itemTemplate, fields: fields, url: url,
+                            options: options, completion: completion, progressBox: progressBox, kernelStage: &kernelStage,
+                            missingParentNeedsCreation: &missingParentNeedsCreation)
                         return
                     }
                     let recoveryURL = try BinDrivePaths.localUploadDirectoryURL().appendingPathComponent("Kernel/system-import-recovery.json")
@@ -1176,8 +1102,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     let incidentRecovery = recoveryPermit?.allows(scope: nasService.newFileScopeID, domain: domain.identifier.rawValue,
                         backingStoreIdentity: domain.backingStoreIdentity,
                         rootIdentity: (try? LocalUploadSnapshotter.metadata(root: root, relativePath: "").identity) ?? "") == true
-                    if (options.contains(.mayAlreadyExist) || incidentRecovery), !options.contains(.deletionConflicted),
-                       !kernel.hasRebuildImportPlan {
+                    if (options.contains(.mayAlreadyExist) || incidentRecovery), !options.contains(.deletionConflicted) {
                         kernelStage = "systemRecovery"
                         if let existing = try await kernel.verifiedSystemRecoveryItem(parentID: parentID,
                             name: itemTemplate.filename, isFolder: itemTemplate.contentType == .folder) {
@@ -1226,11 +1151,24 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     kernelStage = "nativeCreation"
                     if itemTemplate.contentType == .folder {
                         guard url == nil else { throw providerError(.cannotSynchronize) }
-                        let item = try await kernel.createCallbackDirectory(requestID: itemTemplate.itemIdentifier.rawValue,
-                            parentID: parentID, name: itemTemplate.filename, root: root)
-                        if completion.value(try await makeFileProviderItem(item, rootID: rootID), [], false, nil) {
-                            try? await store.resolveFinderCreationFailure(requestID: itemTemplate.itemIdentifier.rawValue)
+                        let requestID = itemTemplate.itemIdentifier.rawValue
+                        let prior: NASKernelSession.PriorDirectoryCreation
+                        if options.isEmpty, RebuildSourceIdentity.temporaryDirectoryFileID(requestID) != nil {
+                            prior = try await kernel.priorFinderDirectoryCreation(requestID: requestID)
+                        } else { prior = .unknown }
+                        let item: RemoteDriveItem
+                        switch prior {
+                        case .published(let current): item = current
+                        case .deleted:
+                            try await store.resolveFinderCreationFailure(requestID: requestID)
+                            completion.value(nil, fields, false, providerError(.excludedFromSync))
+                            return
+                        case .unknown:
+                            item = try await kernel.createCallbackDirectory(requestID: requestID, parentID: parentID, name: itemTemplate.filename, root: root)
                         }
+                        let response = try await makeFileProviderItem(item, rootID: rootID)
+                        try await store.resolveFinderCreationFailure(requestID: requestID)
+                        completion.value(response, [], false, nil)
                         progressBox.value.completedUnitCount = 1
                         await signalTransferState(parentID: parentID)
                         return
@@ -1249,14 +1187,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     }
                     let result = try await makeFileProviderItem(ready.item, rootID: rootID, activity: .idle, nativeResponseReady: true)
                     FileOperationProgress.completeUpload(progressBox.value, totalBytes: max(ready.item.size, 1))
+                    try await store.resolveFinderCreationFailure(requestID: requestID)
                     guard completion.value(result, [], false, nil) else { return }
                     try? await kernel.delivered(ready)
-                    try? await store.resolveFinderCreationFailure(requestID: requestID)
                     await signalTransferState(parentID: parentID)
                     return
                 }
-                let writerPermit = try requireLegacyMutationEngine()
-                defer { withExtendedLifetime(writerPermit) {} }
                 Self.reconciliationLog.notice("create stage=rootLookup trace=\(trace, privacy: .public)")
                 guard let rootID = try await store.rootID() else {
                     throw providerError(.noSuchItem)
@@ -1552,29 +1488,33 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     completion.value(nil, changedFields, false, providerError(.excludedFromSync))
                     return
                 }
-                try await requireSyncRunning()
-                if try SyncWriterFence.production().state().mode == .kernel {
+                let writer = try await mutationWriter(store)
+                defer { withExtendedLifetime(writer) {} }
+                if writer.state.mode == .kernel {
                     guard let nasService, let manager else { throw providerError(.notAuthenticated) }
-                    let root: URL = try await BoundedValueCallback<URL>.wait(seconds: 5) { callback in
-                        manager.getUserVisibleURL(for: .rootContainer, completionHandler: callback)
-                    }
-                    let scoped = root.startAccessingSecurityScopedResource()
-                    defer { if scoped { root.stopAccessingSecurityScopedResource() } }
-                    let kernel = try await NASKernelSession.open(catalog: store, scopeID: nasService.newFileScopeID, role: .nativeCallback, root: root)
-                    let payload = try await kernel.protectModificationContents(newContents, nativeID: item.itemIdentifier.rawValue, root: root)
-                    guard let rootID = try await store.rootID(), let record = try await store.item(id: item.itemIdentifier.rawValue) else {
-                        throw providerError(.cannotSynchronize)
-                    }
-                    guard !changedFields.contains(.contents) || payload != nil else { throw providerError(.cannotSynchronize) }
-                    let current = try await makeFileProviderItem(record, rootID: rootID)
-                    if changedFields == [.creationDate], newContents == nil, !record.isDeleted,
-                       FileProviderItem.hasSameNamespace(requested: item, current: current) {
-                        // Creation date is read-only on the NAS. Returning the unchanged
-                        // field set tells File Provider it is unsupported for this item.
+                    // Finder owns last-used time. An unchanged set of unsupported fields
+                    // leaves those values on disk and completes this metadata request.
+                    if newContents == nil, FileProviderItem.areLocalDateFields(changedFields),
+                       let rootID = try await store.rootID(), let record = try await store.item(id: item.itemIdentifier.rawValue),
+                       !record.isDeleted {
+                        let current = try await makeFileProviderItem(record, rootID: rootID)
+                        guard FileProviderItem.hasSameNamespace(requested: item, current: current) else {
+                            throw KernelError.conflict
+                        }
                         progressBox.value.completedUnitCount = 1
                         completion.value(current, changedFields, false, nil)
                         return
                     }
+                    let root = try await localGenerationRoot()
+                    let scoped = root.startAccessingSecurityScopedResource()
+                    defer { if scoped { root.stopAccessingSecurityScopedResource() } }
+                    let kernel = try await NASKernelSession.open(catalog: store, scopeID: nasService.newFileScopeID, role: .nativeCallback, root: root, writer: writer)
+                    let payload = try await kernel.protectModificationContents(newContents, nativeID: item.itemIdentifier.rawValue, root: root)
+                    guard let rootID = try await store.rootID(), let record = try await store.item(id: item.itemIdentifier.rawValue) else {
+                        throw providerError(.cannotSynchronize)
+                    }
+                    let current = try await makeFileProviderItem(record, rootID: rootID)
+                    guard !changedFields.contains(.contents) || payload != nil else { throw providerError(.cannotSynchronize) }
                     if FileProviderItem.canAcknowledgeUnchangedFileNamespace(
                         requested: item, current: current, changedFields: changedFields, hasNewContents: newContents != nil
                     ) {
@@ -1630,7 +1570,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                             && FileProviderItem.hasSameNamespace(requested: item, current: current),
                         namespaceOnly: newContents == nil && !changedFields.isEmpty
                             && changedFields.subtracting([.filename, .parentItemIdentifier, .contentModificationDate]).isEmpty)
-                    let result = try await makeFileProviderItem(ready.item, rootID: rootID, activity: .idle, nativeResponseReady: ready.hasContentResponse)
+                    let result = try await makeFileProviderItem(ready.item, rootID: rootID, activity: .idle, nativeResponseReady: ready.hasNativeResponse)
                     var handled: NSFileProviderItemFields = [.contents, .filename, .parentItemIdentifier]
                     if requestedMTimeNS != nil { handled.insert(.contentModificationDate) }
                     progressBox.value.completedUnitCount = 1
@@ -1639,8 +1579,6 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     await signalTransferState(for: ready.item)
                     return
                 }
-                let writerPermit = try requireLegacyMutationEngine()
-                defer { withExtendedLifetime(writerPermit) {} }
                 guard let rootID = try await store.rootID(),
                       let record = try await store.item(id: item.itemIdentifier.rawValue) else {
                     throw providerError(.noSuchItem)
@@ -1998,6 +1936,18 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     return
                 }
                 var reportedError = fileProviderErrorForExtension(error)
+                if error as? KernelError == .conflict {
+                    let fields: [(NSFileProviderItemFields, String)] = [
+                        (.contents, "正文"), (.filename, "名称"), (.parentItemIdentifier, "位置"),
+                        (.contentModificationDate, "修改时间"), (.lastUsedDate, "上次使用时间")
+                    ]
+                    let names = fields.compactMap { changedFields.contains($0.0) ? $0.1 : nil }
+                    let operation = names.isEmpty ? "元数据" : names.joined(separator: "、")
+                    reportedError = NSError(domain: NSFileProviderErrorDomain,
+                        code: NSFileProviderError.cannotSynchronize.rawValue,
+                        userInfo: [NSLocalizedDescriptionKey: "Finder 的" + operation + "变更与当前对象记录冲突",
+                                   NSUnderlyingErrorKey: error])
+                }
                 // DSM 的 408（父路径暂未就绪）会被映射成 noSuchItem。对创建/修改
                 // 回执这个错误，系统会认定条目已消失，从而给本地内容另存一份
                 // “名称 2/3…”副本。改为可重试错误，避免边清理边新增。
@@ -2207,15 +2157,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     completion.value(nil)
                     return
                 }
-                try await requireSyncRunning()
-                if try SyncWriterFence.production().state().mode == .kernel {
+                let writer = try await mutationWriter(store)
+                defer { withExtendedLifetime(writer) {} }
+                if writer.state.mode == .kernel {
                     guard let nasService, let manager, let rootID = try await store.rootID() else { throw providerError(.cannotSynchronize) }
-                    let root: URL = try await BoundedValueCallback<URL>.wait(seconds: 5) { callback in
-                        manager.getUserVisibleURL(for: .rootContainer, completionHandler: callback)
-                    }
+                    let root = try await localGenerationRoot()
                     let scoped = root.startAccessingSecurityScopedResource()
                     defer { if scoped { root.stopAccessingSecurityScopedResource() } }
-                    let kernel = try await NASKernelSession.open(catalog: store, scopeID: nasService.newFileScopeID, role: .nativeCallback, root: root)
+                    let kernel = try await NASKernelSession.open(catalog: store, scopeID: nasService.newFileScopeID, role: .nativeCallback, root: root, writer: writer)
                     if let deleted = try await kernel.committedDeletion(nativeID: identifier.rawValue) {
                         progress.completedUnitCount = 1
                         completion.value(nil)
@@ -2240,8 +2189,6 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     await signalTransferState(for: deleted)
                     return
                 }
-                let writerPermit = try requireLegacyMutationEngine()
-                defer { withExtendedLifetime(writerPermit) {} }
                 guard !SyncPauseState.legacyExclusionDeleteHold else {
                     throw NSError(domain: NSFileProviderErrorDomain,
                         code: NSFileProviderError.cannotSynchronize.rawValue,
@@ -2316,7 +2263,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         }
     }
 
-    private func requireSyncRunning() async throws {
+    private func mutationWriter(_ store: MetadataStore) async throws -> SyncWriterPermit {
         if !SyncPauseState.refreshLicenseAccess() {
             throw providerError(.notAuthenticated)
         }
@@ -2329,14 +2276,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 userInfo: [NSLocalizedDescriptionKey: "同步已暂停，请先在菜单栏继续同步"]
             )
         }
-        if let store {
-            try await NASKernelSession.requireCurrentRebuild(catalog: store, scopeID: nasService?.newFileScopeID, backingStoreIdentity: domain.backingStoreIdentity)
-        }
-    }
-
-    private func requireLegacyMutationEngine() throws -> SyncWriterPermit {
+        let permit = try await NASKernelSession.activeWriter(catalog: store)
+        try await NASKernelSession.requireCurrentRebuild(catalog: store, scopeID: nasService?.newFileScopeID, backingStoreIdentity: domain.backingStoreIdentity)
+        if permit.state.mode == .kernel { return permit }
         do {
-            let permit = try SyncWriterFence.production().acquire(.legacy)
             let path=try BinDrivePaths.localUploadDirectoryURL().appendingPathComponent("uploads.sqlite")
             guard try LocalUploadIntentJournal.engineForNativeMutation(databaseURL:path) == .legacy else {
                 throw LocalUploadJournalError.engineMismatch
@@ -2954,6 +2897,11 @@ private actor HydrationProgressCoalescer {
         try? await store.markHydrationCompleted(attempt: attempt, bytes: bytes)
     }
 
+    func deferAttempt(_ attempt: HydrationAttempt, store: MetadataStore) async {
+        lastReportedAt.removeValue(forKey: attempt.token)
+        _ = try? await store.deferHydrationAttempt(attempt)
+    }
+
     func fail(attempt: HydrationAttempt, error: String, store: MetadataStore) async {
         lastReportedAt.removeValue(forKey: attempt.token)
         try? await store.markHydrationFailed(attempt: attempt, error: error)
@@ -2967,6 +2915,181 @@ private enum FileProviderRuntimeError: LocalizedError {
         switch self {
         case let .downloadSizeMismatch(expected, actual):
             "下载大小校验失败：应为 \(expected)，实际为 \(actual)"
+        }
+    }
+}
+
+// MARK: - Historical domain import (never entered by normal creation)
+private extension FileProviderExtension {
+    func reconcileImportCreation(kernel: NASKernelSession, store: MetadataStore, manager: NSFileProviderManager,
+                                 nasService: SynologyNASService, root: URL, rootID: String, parentID: String,
+                                 itemTemplate: NSFileProviderItem, fields: NSFileProviderItemFields, url: URL?,
+                                 options: NSFileProviderCreateItemOptions, completion: FileProviderWriteCompletion,
+                                 progressBox: UncheckedSendableBox<Progress>, kernelStage: inout String,
+                                 missingParentNeedsCreation: inout Bool) async throws {
+        if NASKernelSession.provisionalReimportEnabled,
+           options.contains(.mayAlreadyExist) {
+            kernelStage = "provisionalPreflight"
+            guard !options.contains(.deletionConflicted),
+                  itemTemplate.parentItemIdentifier != .trashContainer,
+                  itemTemplate.parentItemIdentifier != .workingSet,
+                  !(itemTemplate.parentItemIdentifier == .rootContainer && itemTemplate.filename == ".Trash") else { throw KernelError.notReady }
+            let requestID = itemTemplate.itemIdentifier.rawValue
+            let body: RebuildProvisionalReservation.Body = itemTemplate.contentType == .folder ? .directory : (url == nil ? .dataless : .protectedFile)
+            if body == .directory, url != nil { throw KernelError.conflict }
+            // Validate the entire system template before consuming
+            // a capture slot. The real payload is captured below.
+            let dummy: KernelNativePayload? = body == .protectedFile ? .init(id: "preflight", requestID: requestID,
+                captureID: "preflight", sha256: String(repeating: "0", count: 64), md5: String(repeating: "0", count: 32),
+                byteCount: (itemTemplate.documentSize ?? nil)?.int64Value ?? 0) : nil
+            _ = try RebuildProvisionalTemplate.capture(itemTemplate, fields: fields, body: body, payload: dummy, policy: nil)
+            let journal = try await NASKernelSession.openProvisionalJournal(catalog: store, scopeID: nasService.newFileScopeID,
+                domainID: domain.identifier.rawValue, backingStoreIdentity: domain.backingStoreIdentity)
+            let requestLock = try await journal.acquireRequestLock(requestID: requestID)
+            defer { withExtendedLifetime(requestLock) {} }
+            let parent = itemTemplate.parentItemIdentifier.rawValue
+            if itemTemplate.parentItemIdentifier != .rootContainer {
+                if parent.hasPrefix(RebuildProvisionalStore.providerIDPrefix) {
+                    guard let reservedParent = try await journal.reservation(provisionalID: parent), reservedParent.body == .directory else { throw KernelError.notReady }
+                } else {
+                    guard let currentParent = try await store.item(id: parent), currentParent.isFolder, !currentParent.isDeleted,
+                          try await store.unclaimedRebuildItemIDs([parent]).isEmpty else { throw KernelError.notReady }
+                }
+            }
+            let payload: KernelNativePayload?
+            if let url {
+                kernelStage = "provisionalCapture"
+                payload = try await kernel.protectProvisional(contents: url, requestID: requestID, journal: journal,
+                    root: root, backingStoreIdentity: domain.backingStoreIdentity, lock: requestLock)
+            } else { payload = nil }
+            let template = try RebuildProvisionalTemplate.capture(itemTemplate, fields: fields, body: body, payload: payload, policy: nil)
+            let reservation = try await kernel.reserveProvisional(requestID: requestID, parentID: parent,
+                name: itemTemplate.filename, body: body, payload: payload, template: template.encoded(), journal: journal,
+                root: root, backingStoreIdentity: domain.backingStoreIdentity, lock: requestLock)
+            let item = try RebuildProvisionalItem(reservation: reservation)
+            try await journal.preparePresentation(requestID: requestID, contentVersion: item.itemVersion.contentVersion,
+                                                  metadataVersion: item.itemVersion.metadataVersion)
+            try Task.checkCancellation()
+            let replied = try requestLock.withVerifiedLock(requestID: requestID) {
+                completion.value(item, item.pendingFields, false, nil)
+            }
+            if replied { progressBox.value.completedUnitCount = 1 }
+            return
+        }
+        let allowRemoval = options.contains(.mayAlreadyExist)
+        do {
+            kernelStage = "lookupParent"
+            guard let parent = try await store.item(id: parentID) else {
+                let systemContainer = itemTemplate.parentItemIdentifier == .rootContainer ||
+                    itemTemplate.parentItemIdentifier == .trashContainer ||
+                    itemTemplate.parentItemIdentifier == .workingSet
+                let known: Bool
+                do { known = try await kernel.isKnownRebuildParent(parentID) }
+                catch {
+                    if let count = Self.rebuildSourceResolver.sampledCount("missingParentLookupFailed") {
+                        let failure = error as NSError
+                        Self.reconciliationLog.notice("missing parent event=lookupFailed count=\(count, privacy: .public) domain=\(failure.domain, privacy: .public) code=\(failure.code)")
+                    }
+                    throw error
+                }
+                let reason: String
+                if itemTemplate.parentItemIdentifier == .trashContainer { reason = "trash" }
+                else if itemTemplate.parentItemIdentifier == .rootContainer { reason = "root" }
+                else if itemTemplate.parentItemIdentifier == .workingSet { reason = "workingSet" }
+                else { reason = known ? "known" : "unknown" }
+                if let count = Self.rebuildSourceResolver.sampledCount("missingParent-" + reason) {
+                    Self.reconciliationLog.notice("missing parent event=\(reason, privacy: .public) count=\(count, privacy: .public)")
+                }
+                if !systemContainer, !known, allowRemoval, itemTemplate.contentType != .folder, url == nil {
+                    let documentKey = RebuildDocumentIDCorrelation.Key(domain: domain.identifier.rawValue, rootPath: root.standardizedFileURL.path)
+                    let directoryKey = RebuildDirectoryIDCorrelation.Key(domain: domain.identifier.rawValue, rootPath: root.standardizedFileURL.path)
+                    let correlationValid: @Sendable () -> Bool = {
+                        Self.rebuildDocumentCorrelation.allowsExisting(key: documentKey) &&
+                        Self.rebuildDirectoryCorrelation.allowsExisting(key: directoryKey)
+                    }
+                    if correlationValid(), let source = try await kernel.resolveApprovedOrphanInMissingParent(
+                        requestID: itemTemplate.itemIdentifier.rawValue, parentID: parentID, root: root, correlationValid: correlationValid) {
+                        kernelStage = "missingParentRecovery"
+                        try await kernel.recoverApprovedOrphanInMissingParent(sourceProof: source,
+                            requestID: itemTemplate.itemIdentifier.rawValue, parentID: parentID, root: root,
+                            backingStoreIdentity: domain.backingStoreIdentity,
+                            tagData: fields.contains(.tagData) ? (itemTemplate.tagData ?? nil) : nil,
+                            correlationValid: correlationValid)
+                        completion.value(nil, [], false, nil)
+                        progressBox.value.completedUnitCount = 1
+                        return
+                    }
+                }
+                if RebuildMissingParentRoute.shouldRequestParentCreation(isSystemContainer: systemContainer, knownToRebuild: known) {
+                    // In the create callback this asks the system to
+                    // create the missing parent before retrying the child.
+                    missingParentNeedsCreation = true
+                    throw NSError.fileProviderErrorForNonExistentItem(withIdentifier: itemTemplate.parentItemIdentifier)
+                }
+                throw KernelError.notReady
+            }
+            guard parent.isFolder, !parent.isDeleted else { throw KernelError.conflict }
+            let hintedPath = [parent.isRoot ? "" : parent.relativePath, itemTemplate.filename]
+                .filter { !$0.isEmpty }.joined(separator: "/")
+            if RebuildSourceIdentity.isSystemTrashPath(hintedPath) {
+                // Do not occupy a scarce unresolved system URL
+                // slot for the separate system trash namespace.
+                // The kernel independently rechecks the real path.
+                kernelStage = "systemTrashBoundary"
+                throw KernelError.notReady
+            }
+            // A collision can make the template's intended name
+            // differ from the actual source on disk. Resolve the
+            // native request itself after the native callback has
+            // returned, then recheck its physical generation.
+            kernelStage = "sourceURL"
+            let requestID = itemTemplate.itemIdentifier.rawValue
+            guard let sourceProof = await rebuildResolvedSource(manager: manager, root: root, parentID: parentID,
+                parentPath: parent.relativePath, ownerRequestID: requestID, lookupID: requestID, fields: fields, completion: completion,
+                kernel: kernel, allowReviewedOrphanFallback: itemTemplate.contentType != .folder && (allowRemoval || url != nil), hasContents: url != nil,
+                reviewedDirectoryName: allowRemoval && itemTemplate.contentType == .folder && url == nil ? itemTemplate.filename : nil) else { return }
+            if sourceProof.documentIDRequiresCorrelation {
+                let correlationKey = RebuildDocumentIDCorrelation.Key(domain: domain.identifier.rawValue, rootPath: root.standardizedFileURL.path)
+                guard Self.rebuildDocumentCorrelation.allowsExisting(key: correlationKey) else { throw KernelError.notReady }
+            }
+            if sourceProof.verifiedDirectoryFileID != nil {
+                let correlationKey = RebuildDirectoryIDCorrelation.Key(domain: domain.identifier.rawValue, rootPath: root.standardizedFileURL.path)
+                guard Self.rebuildDirectoryCorrelation.allowsExisting(key: correlationKey) else { throw KernelError.notReady }
+            }
+            let sourceURL = sourceProof.sourceURL
+            guard let effectiveName = RebuildSourceIdentity.callbackSourceName(root: root, parentRelativePath: parent.relativePath, source: sourceURL) else { throw KernelError.conflict }
+            if NASUploadPolicy.keepsLocalOnly(name: effectiveName, isFolder: itemTemplate.contentType == .folder) {
+                throw providerError(.excludedFromSync)
+            }
+            var existingCandidateURL: URL?
+            kernelStage = "candidateURL"
+            if let candidate = try await store.item(parentID: parentID, name: effectiveName),
+               try await kernel.requiresReimportCandidateURL(parentID: parentID, name: effectiveName, root: root) {
+                // A previously claimed ID may only be adopted if
+                // both system URLs resolve to this same source.
+                guard let existingProof = await rebuildResolvedSource(manager: manager, root: root, parentID: parentID,
+                    parentPath: parent.relativePath, ownerRequestID: requestID, lookupID: candidate.id, fields: fields, completion: completion, kernel: kernel) else { return }
+                existingCandidateURL = existingProof.sourceURL
+            }
+            kernelStage = "reimport"
+            let ready = try await kernel.reimportCallback(contents: url, sourceURL: sourceURL, sourceProof: sourceProof, existingCandidateURL: existingCandidateURL, requestID: requestID,
+                parentID: parentID, name: effectiveName, isFolder: itemTemplate.contentType == .folder,
+                root: root, backingStoreIdentity: domain.backingStoreIdentity, allowMissingPlaceholderRemoval: allowRemoval,
+                tagData: fields.contains(.tagData) ? (itemTemplate.tagData ?? nil) : nil,
+                isDocumentCorrelationValid: { Self.rebuildDocumentCorrelation.allowsExisting(key: .init(domain: self.domain.identifier.rawValue, rootPath: root.standardizedFileURL.path)) },
+                isDirectoryCorrelationValid: { Self.rebuildDirectoryCorrelation.allowsExisting(key: .init(domain: self.domain.identifier.rawValue, rootPath: root.standardizedFileURL.path)) })
+            let replied: Bool
+            if let item = ready.item {
+                replied = completion.value(try await makeFileProviderItem(item, rootID: rootID, activity: .idle,
+                    nativeResponseReady: true, locallyCompleteOverride: ready.hasLocalBody), [], false, nil)
+            } else {
+                replied = completion.value(nil, [], false, nil)
+            }
+            guard replied else { return }
+            progressBox.value.completedUnitCount = 1
+            try? await kernel.deliveredReimport(ready)
+            await signalTransferState(parentID: parentID)
+            return
         }
     }
 }

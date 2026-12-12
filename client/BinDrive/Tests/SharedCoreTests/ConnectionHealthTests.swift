@@ -1,10 +1,10 @@
 import XCTest
 @testable import BinDriveCore
 final class ConnectionHealthTests: XCTestCase {
-    private func runtime(updated: Date, checked: Date, path: String = "direct_ipv6", control: String = "connected") throws -> BinDriveTailscaleRuntime {
+    private func runtime(updated: Date, checked: Date, path: String = "direct_ipv6", control: String = "connected") throws -> BinDriveTunnelRuntime {
         let formatter = ISO8601DateFormatter()
         let object: [String: Any] = ["schema": 4, "status": "ready", "listen": "127.0.0.1:55446", "target": "100.1.2.3:5001", "updated_at": formatter.string(from: updated), "path_checked_at": formatter.string(from: checked), "data_path": path, "control_status": control]
-        return try JSONDecoder().decode(BinDriveTailscaleRuntime.self, from: JSONSerialization.data(withJSONObject: object))
+        return try JSONDecoder().decode(BinDriveTunnelRuntime.self, from: JSONSerialization.data(withJSONObject: object))
     }
     func testStaleRuntimeCannotExposeDeadLoopback() throws {
         let value = try runtime(updated: Date().addingTimeInterval(-60), checked: Date())

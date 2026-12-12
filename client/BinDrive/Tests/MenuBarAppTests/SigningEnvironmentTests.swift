@@ -4,45 +4,45 @@ import XCTest
 @MainActor
 final class SigningEnvironmentTests: XCTestCase {
     func testHelperDoesNotInheritProxyEvenWhenSystemProxyIsEnabled() {
-        let env = AppModel.tailscaleHelperEnvironment(base: ["HTTPS_PROXY": "http://stale:123", "ALL_PROXY": "socks5://stale:123"],
+        let env = AppModel.tunnelHelperEnvironment(base: ["HTTPS_PROXY": "http://stale:123", "ALL_PROXY": "socks5://stale:123"],
             systemProxySettings: ["HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 7897])
         XCTAssertNil(env["HTTPS_PROXY"])
         XCTAssertNil(env["ALL_PROXY"])
         XCTAssertEqual(env["NO_PROXY"], "*")
-        let direct = AppModel.tailscaleHelperEnvironment(base: ["HTTPS_PROXY": "http://stale:123"], systemProxySettings: [:])
+        let direct = AppModel.tunnelHelperEnvironment(base: ["HTTPS_PROXY": "http://stale:123"], systemProxySettings: [:])
         XCTAssertNil(direct["HTTPS_PROXY"])
         XCTAssertEqual(direct["NO_PROXY"], "*")
     }
 
     func testHelperProxyArgumentOnlyFromExplicitSystemProxy() {
-        XCTAssertNil(AppModel.tailscaleHelperProxyArgument(systemProxySettings: [:]))
-        XCTAssertNil(AppModel.tailscaleHelperProxyArgument(
+        XCTAssertNil(AppModel.tunnelHelperProxyArgument(systemProxySettings: [:]))
+        XCTAssertNil(AppModel.tunnelHelperProxyArgument(
             systemProxySettings: ["HTTPSEnable": 0, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 7897]))
-        XCTAssertNil(AppModel.tailscaleHelperProxyArgument(
+        XCTAssertNil(AppModel.tunnelHelperProxyArgument(
             systemProxySettings: ["HTTPSEnable": 1, "HTTPSProxy": "", "HTTPSPort": 7897]))
-        XCTAssertNil(AppModel.tailscaleHelperProxyArgument(
+        XCTAssertNil(AppModel.tunnelHelperProxyArgument(
             systemProxySettings: ["HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 0]))
-        XCTAssertEqual(AppModel.tailscaleHelperProxyArgument(
+        XCTAssertEqual(AppModel.tunnelHelperProxyArgument(
             systemProxySettings: ["HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 7897]),
             "http://127.0.0.1:7897")
-        XCTAssertEqual(AppModel.tailscaleHelperProxyArgument(
+        XCTAssertEqual(AppModel.tunnelHelperProxyArgument(
             systemProxySettings: ["HTTPEnable": 1, "HTTPProxy": "192.168.1.5", "HTTPPort": 8080]),
             "http://192.168.1.5:8080")
     }
 
-    func testResolveTailscaleHelperProxyPrefersDirectAndFallsBackToSystemProxy() {
-        XCTAssertNil(AppModel.resolveTailscaleHelperProxy(
+    func testResolveTunnelHelperProxyPrefersDirectAndFallsBackToSystemProxy() {
+        XCTAssertNil(AppModel.resolveTunnelHelperProxy(
             systemProxy: "http://127.0.0.1:7897",
             directControlReachable: true
         ))
         XCTAssertEqual(
-            AppModel.resolveTailscaleHelperProxy(
+            AppModel.resolveTunnelHelperProxy(
                 systemProxy: "http://127.0.0.1:7897",
                 directControlReachable: false
             ),
             "http://127.0.0.1:7897"
         )
-        XCTAssertNil(AppModel.resolveTailscaleHelperProxy(
+        XCTAssertNil(AppModel.resolveTunnelHelperProxy(
             systemProxy: nil,
             directControlReachable: false
         ))

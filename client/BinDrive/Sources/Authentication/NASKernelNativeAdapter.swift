@@ -112,9 +112,28 @@ public enum NASKernelNativeAdapter {
     }
 
     public static func protectCallback(contents: URL, requestID: String, root: URL, storage: URL,
-                                       ledger: SyncKernelStore, permit: SyncWriterPermit) async throws -> KernelNativePayload {
+                                       ledger: SyncKernelStore, permit: SyncWriterPermit,
+                                       reuseUnbound: Bool = false) async throws -> KernelNativePayload {
         guard permit.state.mode == .kernel else { throw KernelCatalogError.wrongOwner }
         let scope = await ledger.scopeID
+        if reuseUnbound {
+            let candidates = try await ledger.unboundNativeCallbackPayloads(requestID: requestID)
+            if !candidates.isEmpty,
+               let staged = try? await LocalFileWork.run({ try LocalUploadSnapshotter.systemStagingDigests(contents: contents) }) {
+                for candidate in candidates where candidate.byteCount == staged.byteCount
+                    && candidate.sha256 == staged.sha256 && candidate.md5 == staged.md5 {
+                    let verified = (try? await LocalFileWork.run { () -> Bool in
+                        let files = try captureFiles(storage: storage, name: candidate.captureID)
+                        guard files.body != nil, files.sidecar != nil else { return false }
+                        let intent = LocalUploadIntent(scopeID: scope, relativePath: "", sourceGeneration: "",
+                            byteCount: candidate.byteCount, snapshotName: candidate.captureID, expectedMD5: candidate.md5)
+                        let sha = try LocalUploadSnapshotter.serviceSHA256(captures: storage, intent: intent)
+                        return sha == candidate.sha256
+                    }) ?? false
+                    if verified { return candidate }
+                }
+            }
+        }
         let body = try await LocalFileWork.run {
             try LocalUploadSnapshotter.captureSystemStaging(scopeID: scope, contents: contents, userRoot: root, storage: storage)
         }
@@ -505,7 +524,8 @@ public enum NASKernelNativeAdapter {
         let op = KernelOperation(id: UUID().uuidString, objectID: objectID, generation: generation,
             action: isFolder ? .createDirectory : .uploadNew, parentID: parentID, name: name,
             contentSHA256: payload?.sha256, captureID: payload?.captureID)
-        let context = KernelPublicationContext(relativePath: path, byteCount: payload?.byteCount ?? 0, md5: payload?.md5)
+        let context = KernelPublicationContext(relativePath: path, byteCount: payload?.byteCount ?? 0, md5: payload?.md5,
+            finderCreationRequestID: requestID)
         let head = try await ledger.objectState(objectID)?.currentOperation
         let id = try await ledger.admitObjectMutation(op, clientID: clientID, requestAlias: successorAlias ?? ("creation-request:" + requestID + ":" + (payload?.id ?? "directory")),
             payloadID: payload?.id, context: context, expectedCurrentOperationID: head, nativeIdentity: nativeIdentity)
@@ -661,15 +681,16 @@ public enum NASKernelNativeAdapter {
             defer { closedir(dirStream) }
             let streamFD = dirfd(dirStream)
             var candidates: [DiskCandidate] = []
-            var examined = 0
+            var visitedEntries = 0
             var tooYoung = 0
-            while examined < scanLimit, let entry = readdir(dirStream) {
+            let maxVisitedEntries = max(scanLimit * 4, scanLimit)
+            while candidates.count < scanLimit, visitedEntries < maxVisitedEntries, let entry = readdir(dirStream) {
                 let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
                     ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
                 }
                 if name == "." || name == ".." || name.hasSuffix(".json") || name.hasPrefix(".") || skipNames.contains(name) { continue }
                 guard !name.isEmpty, !name.contains("/"), !name.contains("\u{0}") else { continue }
-                examined += 1
+                visitedEntries += 1
                 var st = stat()
                 guard fstatat(streamFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
                 guard st.st_mode & S_IFMT == S_IFREG, st.st_uid == geteuid(), st.st_nlink == 1, st.st_mode & 0o077 == 0 else { continue }
@@ -689,7 +710,7 @@ public enum NASKernelNativeAdapter {
                 }
                 candidates.append(DiskCandidate(name: name, byteCount: Int64(st.st_size), body: fileIdentity(st), sidecar: sidecarID, sidecarBytes: sidecarBytes))
             }
-            return (dirID, candidates, examined, tooYoung)
+            return (dirID, candidates, visitedEntries, tooYoung)
         }
         guard let scan else {
             return (CaptureReclaimReport(examined: 0, reclaimed: 0, reclaimedBytes: 0, skippedTooYoung: 0, skippedUnsafe: 0, dryRun: dryRun), [])

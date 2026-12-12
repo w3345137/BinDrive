@@ -99,32 +99,39 @@ public enum BinDrivePaths {
         return directory
     }
 
-    public static func tailscaleDirectoryURL(fileManager: FileManager = .default) throws -> URL {
+    /// Preserves the legacy on-disk "Tailscale" folder name so existing
+    /// self-hosted tsnet node state and upgrade snapshots stay compatible.
+    public static func remoteTunnelDirectoryURL(fileManager: FileManager = .default) throws -> URL {
         let directory = try applicationSupportDirectory(fileManager: fileManager)
             .appendingPathComponent("Tailscale", isDirectory: true)
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
     }
 
-    public static func tailscaleStateDirectoryURL(fileManager: FileManager = .default) throws -> URL {
-        let directory = try tailscaleDirectoryURL(fileManager: fileManager)
+    public static func remoteTunnelStateDirectoryURL(fileManager: FileManager = .default) throws -> URL {
+        let directory = try remoteTunnelDirectoryURL(fileManager: fileManager)
             .appendingPathComponent("State", isDirectory: true)
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
     }
 
-    public static func tailscaleRuntimeURL(fileManager: FileManager = .default) throws -> URL {
-        try tailscaleDirectoryURL(fileManager: fileManager)
+    public static func remoteTunnelRuntimeURL(fileManager: FileManager = .default) throws -> URL {
+        try remoteTunnelDirectoryURL(fileManager: fileManager)
             .appendingPathComponent("runtime.json")
     }
 
-    public static func tailscaleTargetURL(fileManager: FileManager = .default) throws -> URL {
-        try tailscaleDirectoryURL(fileManager: fileManager)
+    public static func remoteTunnelTargetURL(fileManager: FileManager = .default) throws -> URL {
+        try remoteTunnelDirectoryURL(fileManager: fileManager)
             .appendingPathComponent("nas-target.txt")
     }
 
+    public static func remoteTunnelControlURLFile(fileManager: FileManager = .default) throws -> URL {
+        try remoteTunnelDirectoryURL(fileManager: fileManager)
+            .appendingPathComponent("control-url.txt")
+    }
+
     public static func nasRouteOverrideURL(fileManager: FileManager = .default) throws -> URL {
-        try tailscaleDirectoryURL(fileManager: fileManager)
+        try remoteTunnelDirectoryURL(fileManager: fileManager)
             .appendingPathComponent("nas-route-override.json")
     }
 
@@ -184,7 +191,7 @@ public enum BinDrivePaths {
     }
 }
 
-public struct BinDriveTailscaleRuntime: Codable, Equatable, Sendable {
+public struct BinDriveTunnelRuntime: Codable, Equatable, Sendable {
     public let schema: Int
     public let status: String
     public let listen: String?
@@ -197,7 +204,7 @@ public struct BinDriveTailscaleRuntime: Codable, Equatable, Sendable {
     public var syncTarget: String? = nil
     public var syncStatus: String? = nil
     public let authURL: String?
-    public let tailscaleIPs: [String]?
+    public let tunnelIPs: [String]?
     public let backendState: String?
     public let controlStatus: String?
     public let targetPeerOnline: Bool?
@@ -211,7 +218,7 @@ public struct BinDriveTailscaleRuntime: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case schema, status, listen, target, error
         case authURL = "auth_url"
-        case tailscaleIPs = "tailscale_ips"
+        case tunnelIPs = "tailscale_ips"
         case backendState = "backend_state"
         case controlStatus = "control_status"
         case targetPeerOnline = "target_peer_online"
@@ -312,15 +319,15 @@ public struct BinDriveTailscaleRuntime: Codable, Equatable, Sendable {
     }
 }
 
-public enum BinDriveTailscaleRuntimeStore {
-    public static func load(fileManager: FileManager = .default) throws -> BinDriveTailscaleRuntime? {
-        let url = try BinDrivePaths.tailscaleRuntimeURL(fileManager: fileManager)
+public enum BinDriveTunnelRuntimeStore {
+    public static func load(fileManager: FileManager = .default) throws -> BinDriveTunnelRuntime? {
+        let url = try BinDrivePaths.remoteTunnelRuntimeURL(fileManager: fileManager)
         guard fileManager.fileExists(atPath: url.path) else { return nil }
-        return try JSONDecoder().decode(BinDriveTailscaleRuntime.self, from: Data(contentsOf: url))
+        return try JSONDecoder().decode(BinDriveTunnelRuntime.self, from: Data(contentsOf: url))
     }
 
     public static func saveTarget(_ target: String, fileManager: FileManager = .default) throws {
-        let url = try BinDrivePaths.tailscaleTargetURL(fileManager: fileManager)
+        let url = try BinDrivePaths.remoteTunnelTargetURL(fileManager: fileManager)
         try Data(target.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
             .write(to: url, options: .atomic)
     }

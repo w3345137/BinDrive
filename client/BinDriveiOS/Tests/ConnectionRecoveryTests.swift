@@ -174,6 +174,7 @@ import XCTest
         XCTAssertEqual(ConnectionFailure.classify(URLError(.timedOut)), .network)
         XCTAssertEqual(ConnectionFailure.classify(URLError(.serverCertificateUntrusted)), .certificate)
         XCTAssertEqual(ConnectionFailure.classify(NSError(domain: "go", code: 1, userInfo: [NSLocalizedDescriptionKey:"[bindrive:authentication] NAS 错误码 403"])), .authentication)
+        XCTAssertEqual(ConnectionFailure.classify(NSError(domain: "go", code: 1, userInfo: [NSLocalizedDescriptionKey:"同步服务返回 HTTP 503"])), .network)
     }
     func testDiagnosticsExportsOnlyNewSafeLogAndFlushesBeforeReading() async throws {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

@@ -39,12 +39,6 @@
 	<string>Copyright © 2026 WorkBuddy</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>BinDrive 需要访问局域网内的 NAS，以便在公司或家庭网络下直连同步，不必经过公网。</string>
-	<key>SUFeedURL</key>
-	<string>https://example.com/bindrive/appcast.xml</string>
-	<key>SUPublicEDKey</key>
-	<string>YOUR_SPARKLE_PUBLIC_ED_KEY</string>
-	<key>SUScheduledCheckInterval</key>
-	<integer>86400</integer>
 	<key>UTExportedTypeDeclarations</key>
 	<array>
 		<dict>

@@ -112,6 +112,7 @@ private final class PendingTestEnumerator: NSObject, NSFileProviderPendingSetEnu
     let refreshInterval: TimeInterval = 15
     var isMaximumSizeReached = false
     var anchorAvailable = true
+    var empty = false
     var fullCalls = 0
     var changeCalls = 0
     var changeError: Error?
@@ -121,6 +122,7 @@ private final class PendingTestEnumerator: NSObject, NSFileProviderPendingSetEnu
     }
     func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
         fullCalls += 1
+        if empty { observer.finishEnumerating(upTo: nil); return }
         observer.didEnumerate([PendingTestItem("old", error: NSFileProviderError(.versionNoLongerAvailable)),
                                PendingTestItem("keep", error: NSFileProviderError(.cannotSynchronize))])
         observer.finishEnumerating(upTo: nil)
@@ -134,9 +136,32 @@ private final class PendingTestEnumerator: NSObject, NSFileProviderPendingSetEnu
     }
 }
 final class PendingSetTrackerTests: XCTestCase {
+    @MainActor func testSmallNonemptyPendingSetDoesNotReplayExpiredAnchor() async throws {
+        let source = PendingTestEnumerator()
+        let tracker = PendingSetTracker { source }
+        _ = try await tracker.read()
+        source.changeError = NSFileProviderError(.syncAnchorExpired)
+        _ = try await tracker.read()
+        XCTAssertEqual(source.changeCalls, 0)
+        XCTAssertEqual(source.fullCalls, 2)
+    }
+
+    @MainActor func testEmptyPendingSetDiscardsAnchorAndDiscoversNewWork() async throws {
+        let source = PendingTestEnumerator()
+        let tracker = PendingSetTracker(minimumDeltaCount: 1) { source }
+        source.empty = true
+        _ = try await tracker.read()
+        source.empty = false
+        let next = try await tracker.read()
+        XCTAssertEqual(Set(next.snapshot.identifiers), ["old", "keep"])
+        XCTAssertEqual(source.fullCalls, 2)
+        XCTAssertEqual(source.changeCalls, 0)
+    }
+
     @MainActor func testDeltaRemovesFinishedItemsAndReplacesOldErrorsAndConfirmationState() async throws {
-        let source = PendingTestEnumerator(); let tracker = PendingSetTracker { source }
+        let source = PendingTestEnumerator(); let tracker = PendingSetTracker(minimumDeltaCount: 1) { source }
         let first = try await tracker.read()
+        XCTAssertTrue(first.uploadStatusDetails["keep"]?.contains("keep · NSFileProviderErrorDomain (-2005)") == true)
         XCTAssertEqual(first.legacyVersionErrorIdentifiers, ["old"])
         XCTAssertEqual(first.uploadConfirmationPendingIdentifiers, ["old", "keep"])
         let next = try await tracker.read()
@@ -148,13 +173,13 @@ final class PendingSetTrackerTests: XCTestCase {
     }
     @MainActor func testAnchorlessSnapshotsRebuildRatherThanAccumulate() async throws {
         let source = PendingTestEnumerator(); source.anchorAvailable = false
-        let tracker = PendingSetTracker { source }
+        let tracker = PendingSetTracker(minimumDeltaCount: 1) { source }
         _ = try await tracker.read(); _ = try await tracker.read()
         XCTAssertEqual(source.fullCalls, 2); XCTAssertEqual(source.changeCalls, 0)
     }
     @MainActor func testCappedDeltasStayIncompleteAndUncappingRequiresFreshFullProof() async throws {
         let source = PendingTestEnumerator(); source.isMaximumSizeReached = true
-        let tracker = PendingSetTracker { source }
+        let tracker = PendingSetTracker(minimumDeltaCount: 1) { source }
         _ = try await tracker.read()
         let capped = try await tracker.read()
         XCTAssertTrue(capped.isMaximumSizeReached)
@@ -173,7 +198,7 @@ final class PendingSetTrackerTests: XCTestCase {
         XCTAssertEqual(source.fullCalls, 3); XCTAssertEqual(source.changeCalls, 1)
     }
     @MainActor func testExpiredAnchorFallsBackOnceButTransientFailureDoesNotLaunchFullScan() async throws {
-        let source = PendingTestEnumerator(); let tracker = PendingSetTracker { source }
+        let source = PendingTestEnumerator(); let tracker = PendingSetTracker(minimumDeltaCount: 1) { source }
         _ = try await tracker.read()
         source.changeError = URLError(.timedOut)
         do { _ = try await tracker.read(); XCTFail("Transient failure must be reported") } catch {}

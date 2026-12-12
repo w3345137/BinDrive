@@ -4,6 +4,15 @@ import BinDriveCore
 @testable import BinDrive
 
 final class MenuBarSyncStatusTests: XCTestCase {
+    func testHungTimeMachineCommandYieldsToNextRefresh() async {
+        let timeout = await TimeMachineCommand.run(["5"], executable: "/bin/sleep", timeout: 0.1)
+        XCTAssertEqual(timeout.status, -1)
+        XCTAssertTrue(timeout.output.contains("超时"))
+        let next = await TimeMachineCommand.run(["ok"], executable: "/bin/echo", timeout: 2)
+        XCTAssertEqual(next.status, 0)
+        XCTAssertEqual(next.output, "ok\n")
+    }
+
     func testIsolatedDeleteKeepsOriginalFailureAndDoesNotAdvertiseRetry() {
         var row = NamespaceActivityRecord(id: "kernel:op", kind: .delete, relativePath: "folder", previousPath: nil,
             status: .failed, startedAt: Date(), updatedAt: Date(), completedAt: nil, errorMessage: "等待重试 · 超时")
@@ -138,9 +147,9 @@ final class MenuBarSyncStatusTests: XCTestCase {
     func testFailureDetailCarriesTheReasonWhenOneIsKnown() {
         let named = DashboardSyncStatus.resolve(connected: true, paused: false, failed: true,
             transferring: false, maintaining: false, pendingCount: 0, pendingCountIsLimited: false,
-            failureReason: KernelLaneIssue(lanes: ["remote", "dispatch"]).errorDescription)
+            failureReason: KernelLaneIssue(reasons: ["remote": "网络异常", "dispatch": "版本冲突"]).errorDescription)
         XCTAssertEqual(named.title, "同步需处理")
-        XCTAssertTrue(named.detail.contains("操作派发、远端变更遇到问题，后台正在重试"))
+        XCTAssertTrue(named.detail.contains("操作派发 · 版本冲突，远端变更 · 网络异常。后台正在重试"))
 
         let unnamed = DashboardSyncStatus.resolve(connected: true, paused: false, failed: true,
             transferring: false, maintaining: false, pendingCount: 0, pendingCountIsLimited: false)

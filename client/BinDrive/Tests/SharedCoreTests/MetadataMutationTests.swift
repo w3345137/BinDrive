@@ -18,6 +18,12 @@ final class MetadataMutationTests: XCTestCase {
         try await store.resolveFinderCreationFailure(requestID: "request")
         let after = try await store.pendingTransferSummary()
         XCTAssertEqual(after.failedFiles, 0)
+        let reopened = try MetadataStore(databaseURL: directory.appendingPathComponent("metadata.sqlite"), readOnly: true)
+        let history = try await reopened.recentTransfers(direction: .upload, limit: 10)
+        XCTAssertEqual(history.first?.status, .failed)
+        XCTAssertEqual(history.first?.errorMessage, "Finder 创建受阻 · 内容版本不同")
+        let recovered = try await reopened.pendingTransferSummary()
+        XCTAssertEqual(recovered.failedFiles, 0)
     }
 
     func testFolderRenameKeepsTransferFailuresAttachedToRetryPath() async throws {

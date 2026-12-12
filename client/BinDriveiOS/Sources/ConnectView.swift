@@ -14,7 +14,7 @@ struct ConnectView: View {
     var body: some View {
         NavigationStack {
             Form {
-                if !model.offline.isEmpty {
+                if !model.visibleOffline.isEmpty {
                     Section { Button("打开已下载文件") { showingOffline = true } }
                 }
                 Section {

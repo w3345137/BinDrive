@@ -60,7 +60,7 @@ struct FileListView: View {
     var foldersOnly = false
     var onFolderSelected: ((String) -> Void)? = nil
     @State private var files: [NASFile] = []
-    @State private var total = 0
+    @State private var cursor: DirectoryCursor?
     @State private var loading = false
     @State private var failed = false
     @State private var loadError: String?
@@ -85,7 +85,7 @@ struct FileListView: View {
             ForEach(foldersOnly ? sorted.filter(\.isdir) : sorted) { file in
                 row(for: file)
             }
-            if files.count < total && !files.isEmpty {
+            if cursor != nil {
                 HStack {
                     Spacer()
                     if loading { ProgressView() } else { Text("加载更多…").foregroundStyle(.secondary) }
@@ -166,10 +166,15 @@ struct FileListView: View {
                     }
                 }
             } label: {
-                FileRow(file: file, downloaded: downloaded(file))
+                HStack {
+                    FileRow(file: file, downloaded: downloaded(file))
+                    if model.preparingVideo == file.path {
+                        ProgressView().accessibilityLabel("正在准备播放")
+                    }
+                }
             }
             .buttonStyle(.plain)
-            .disabled(model.downloading != nil || model.reconnecting)
+            .disabled(model.downloading != nil || model.reconnecting || model.preparingVideo != nil)
             .contextMenu {
                 if file.streamable {
                     Button("下载到手机") {
@@ -183,8 +188,7 @@ struct FileListView: View {
     }
 
     private func downloaded(_ file: NASFile) -> Bool {
-        let key = MobileCacheKey(model.settings.credentialKey + "|" + file.path)
-        return model.offline.contains { $0.id == key }
+        model.cachedFile(file)?.matches(file) == true
     }
 
     private static var extendedPlaybackAvailable: Bool {
@@ -199,18 +203,18 @@ struct FileListView: View {
         loading = true; failed = false; loadError = nil
         defer { loading = false }
         do {
-            let payload = try await model.list(path, offset: 0)
-            files = payload.files; total = payload.total
+            let payload = try await model.list(path, from: DirectoryCursor())
+            files = payload.files; cursor = payload.next
         } catch { failed = true; loadError = error.localizedDescription }
     }
 
     private func loadMore() async {
-        guard !loading, files.count < total else { return }
+        guard !loading, let next = cursor else { return }
         loading = true
         defer { loading = false }
         do {
-            let payload = try await model.list(path, offset: files.count)
-            files.append(contentsOf: payload.files); total = payload.total
+            let payload = try await model.list(path, from: next)
+            files.append(contentsOf: payload.files); cursor = payload.next
         } catch { failed = true; loadError = error.localizedDescription }
     }
 }

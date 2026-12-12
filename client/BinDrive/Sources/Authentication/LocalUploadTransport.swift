@@ -161,8 +161,22 @@ struct NASServiceReceipt: Decodable {
     let sha256: String
     let size: Int64
 }
-public enum NASServiceError: Error, Equatable {
+public enum NASServiceError: Error, Equatable, LocalizedError {
     case invalidConfiguration, unauthorized, scope, pending, unknown, review, conflict, retry, invalidReceipt
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidConfiguration: "NAS 同步服务配置无效"
+        case .unauthorized: "NAS 同步服务认证失败，请重新配对"
+        case .scope: "NAS 同步范围不匹配"
+        case .pending: "NAS 正在处理该请求，请稍候"
+        case .unknown: "NAS 上未找到对应记录"
+        case .review: "文件存在冲突，需人工确认"
+        case .conflict: "文件版本已变化，需重新同步"
+        case .retry: "NAS 链路短暂波动，请稍后重试"
+        case .invalidReceipt: "NAS 同步回执校验失败"
+        }
+    }
 }
 
 enum NASServiceEpochBinding {
@@ -290,7 +304,7 @@ private final class NASServiceUploadProgress: NSObject, URLSessionTaskDelegate, 
 /// whose loopback address or paired target is invalid. Neither case may send
 /// traffic; only the former should be retried as a transient outage.
 enum NASServiceRelayRoute {
-    static func endpoint(runtime: BinDriveTailscaleRuntime, pairedNASHost: String, servicePort: Int) throws -> URL {
+    static func endpoint(runtime: BinDriveTunnelRuntime, pairedNASHost: String, servicePort: Int) throws -> URL {
         guard runtime.isReadyForTraffic, let listen = runtime.syncListen, !listen.isEmpty,
               let target = runtime.syncTarget, !target.isEmpty else { throw NASServiceError.retry }
         guard let endpoint = runtime.validatedSyncServiceRouteURL(expectedNASHost: pairedNASHost, port: servicePort) else {
@@ -311,9 +325,9 @@ enum NASServiceDirectRoute {
                   let value = Int(part), (0...255).contains(value), String(value) == part else { return nil }
             return value
         }
-        // Tailscale uses the 100.64.0.0/10 CGNAT range. It is a private,
-        // authenticated route on this Mac (the same class as RFC1918), so a
-        // paired Tailscale address is a valid direct endpoint.
+        // The self-hosted tsnet mesh uses the 100.64.0.0/10 CGNAT range. It is
+        // a private, authenticated route on this Mac (the same class as RFC1918),
+        // so a paired mesh address is a valid direct endpoint.
         let privateIPv4 = octets[0] == 10
             || (octets[0] == 172 && (16...31).contains(octets[1]))
             || (octets[0] == 192 && octets[1] == 168)
@@ -341,7 +355,7 @@ public final class NASServiceClient: NASServiceUploadTransport, NASServiceEquiva
     /// Bind the helper's local relay to the independently paired NAS target.
     /// A reachable TCP socket is not authentication; the TLS delegate still
     /// validates the paired server name, anchor and exact certificate digest.
-    public convenience init(tsnetRuntime: BinDriveTailscaleRuntime, pairedNASHost: String,
+    public convenience init(tsnetRuntime: BinDriveTunnelRuntime, pairedNASHost: String,
                             servicePort: Int = 9443, identity: SecIdentity,
                             anchor: SecCertificate, serverDigest: Data, serverName: String, stateEpoch: String? = nil) throws {
         let endpoint = try NASServiceRelayRoute.endpoint(runtime: tsnetRuntime, pairedNASHost: pairedNASHost, servicePort: servicePort)
@@ -670,7 +684,9 @@ extension NASServiceClient: ObjectFeedTransport, NASObjectTransport, NASObjectCo
                 var waits = 0
                 while true {
                     try Task.checkCancellation()
-                    let (temporary, response) = try await bodyDownload(for: request, progress: nil)
+                    let (temporary, response) = try await bodyDownload(for: request, progress: { bytes, _ in
+                        progress?(offset + min(max(0, bytes), count), expected.observation.size)
+                    })
                     defer { try? FileManager.default.removeItem(at: temporary) }
                     guard let http = response as? HTTPURLResponse else { throw NASServiceError.invalidReceipt }
                     if http.statusCode == 503 && waits < 120 {
@@ -937,21 +953,44 @@ enum NASChunkDownloadCache {
         guard total > 0, total <= Int64.max - chunkSize else { throw NASServiceError.invalidConfiguration }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let name = digest(Data(key.utf8)), directory = root.appendingPathComponent(name, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        for url in [root, directory] {
-            let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            guard values.isDirectory == true, values.isSymbolicLink != true else { throw NASServiceError.invalidConfiguration }
+        func lock(_ fd: Int32) async throws {
+            while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+                guard errno == EWOULDBLOCK || errno == EINTR else { throw POSIXError(.EIO) }
+                try await Task.sleep(for: .milliseconds(100))
+            }
         }
-        let lockFD = Darwin.open(directory.appendingPathComponent("lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard lockFD >= 0 else { throw POSIXError(.EIO) }
-        defer { Darwin.close(lockFD) }
-        while flock(lockFD, LOCK_EX | LOCK_NB) != 0 {
-            guard errno == EWOULDBLOCK else { throw POSIXError(.EIO) }
-            try await Task.sleep(for: .milliseconds(100))
+        guard try root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else { throw NASServiceError.invalidConfiguration }
+        // Waiters may have opened a directory that another download just retired.
+        // Revalidate its inode while holding the lock before touching any child.
+        func acquireDirectory() async throws -> Int32 {
+            while true {
+                try Task.checkCancellation()
+                if mkdir(directory.path, 0o700) != 0 && errno != EEXIST { throw POSIXError(.EIO) }
+                let fd = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                if fd < 0 && errno == ENOENT { continue }
+                guard fd >= 0 else { throw POSIXError(.EIO) }
+                do { try await lock(fd) } catch { Darwin.close(fd); throw error }
+                var opened = stat(), current = stat()
+                if fstat(fd, &opened) == 0, lstat(directory.path, &current) == 0,
+                   opened.st_dev == current.st_dev, opened.st_ino == current.st_ino { return fd }
+                Darwin.close(fd)
+            }
         }
-        defer { flock(lockFD, LOCK_UN) }
+        let directoryFD = try await acquireDirectory()
+        defer { Darwin.close(directoryFD) }
+        // Also honor the previous build's mutex when adopting an old prefix.
+        let legacyFD = Darwin.open(directory.appendingPathComponent("lock").path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        guard legacyFD >= 0 || errno == ENOENT else { throw POSIXError(.EIO) }
+        defer { if legacyFD >= 0 { Darwin.close(legacyFD) } }
+        if legacyFD >= 0 { try await lock(legacyFD) }
         try Task.checkCancellation()
         let part = directory.appendingPathComponent("body.part"), manifest = directory.appendingPathComponent("prefix.json")
+        // A previous exclusive rename may have published the verified body
+        // immediately before process exit, leaving only its private journal.
+        var bodyInfo = stat()
+        if lstat(part.path, &bodyInfo) != 0 && errno == ENOENT {
+            if unlink(manifest.path) != 0 && errno != ENOENT { throw POSIXError(.EIO) }
+        }
         let fd = Darwin.open(part.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(.EIO) }
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -965,12 +1004,14 @@ enum NASChunkDownloadCache {
                   journal.hashes.count <= Int((total + chunkSize - 1) / chunkSize) else { throw NASServiceError.invalidReceipt }
         }
         var offset: Int64 = 0
+        var wholeDigest = SHA256()
         for hash in journal.hashes {
             try Task.checkCancellation()
             let count = min(chunkSize, total - offset)
             guard let bytes = try file.read(upToCount: Int(count)), bytes.count == Int(count), digest(bytes) == hash else {
                 throw NASServiceError.invalidReceipt // retain corrupt evidence; never publish it
             }
+            wholeDigest.update(data: bytes)
             offset += count
         }
         // Discard only a private unjournaled tail left between body fsync and
@@ -978,23 +1019,45 @@ enum NASChunkDownloadCache {
         try file.truncate(atOffset: UInt64(offset)); try file.seek(toOffset: UInt64(offset))
         if offset > 0 { NSLog("BinDrive verified download prefix reused bytes=%lld", offset) }
         progress?(offset, total)
-        while offset < total {
-            try Task.checkCancellation()
-            let count = min(chunkSize, total - offset)
-            let bytes = try await fetch(offset, count)
-            guard bytes.count == Int(count) else { throw NASServiceError.invalidReceipt }
-            try Task.checkCancellation()
-            try file.write(contentsOf: bytes); try file.synchronize()
-            journal.hashes.append(digest(bytes))
+        var savedCount = journal.hashes.count
+        func checkpoint() throws {
+            guard savedCount != journal.hashes.count else { return }
+            try file.synchronize()
             try JSONEncoder().encode(journal).write(to: manifest, options: .atomic)
-            offset += count; progress?(offset, total)
+            savedCount = journal.hashes.count
         }
-        try await LocalFileWork.run { try NASFileContentVerification.verifyBytes(part, sha256: sha256, byteCount: total) }
+        do {
+            while offset < total {
+                try Task.checkCancellation()
+                let count = min(chunkSize, total - offset)
+                let bytes = try await fetch(offset, count)
+                guard bytes.count == Int(count) else { throw NASServiceError.invalidReceipt }
+                try Task.checkCancellation()
+                try file.write(contentsOf: bytes)
+                wholeDigest.update(data: bytes)
+                journal.hashes.append(digest(bytes))
+                offset += count
+                if journal.hashes.count - savedCount >= 8 { try checkpoint() }
+                progress?(offset, total)
+            }
+        } catch {
+            try checkpoint()
+            throw error
+        }
+        try checkpoint()
+        guard wholeDigest.finalize().map({ String(format: "%02x", $0) }).joined() == sha256,
+              try file.seekToEnd() == UInt64(total) else { throw NASServiceError.invalidReceipt }
         try Task.checkCancellation()
-        // copyItem refuses an occupied destination. The caller owns a private
-        // destination and only hands it to File Provider after full verification.
-        try FileManager.default.copyItem(at: part, to: destination)
-        try FileManager.default.removeItem(at: part)
+        if renamex_np(part.path, destination.path, UInt32(RENAME_EXCL)) != 0 {
+            let failure = errno
+            guard failure == EXDEV else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(failure)) }
+            try FileManager.default.copyItem(at: part, to: destination)
+            try FileManager.default.removeItem(at: part)
+        }
         try FileManager.default.removeItem(at: manifest)
+        // rmdir only removes an empty cache directory. A legacy lock stays
+        // addressable for the full lifetime of clients using the old protocol.
+        if legacyFD < 0 { _ = rmdir(directory.path) }
+
     }
 }

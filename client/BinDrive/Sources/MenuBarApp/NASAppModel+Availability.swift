@@ -123,6 +123,7 @@ extension AppModel {
                         guard let token = try await store.availabilityActionToken(itemID: id, kind: "keep") else { continue }
                         do {
                             guard let item = try await store.item(id: id),
+                                  !NASUploadPolicy.keepsLocalOnly(name: item.name, isFolder: item.isFolder),
                                   item.availabilityPolicy == .keepDownloaded || item.availabilityPolicy == .availableEvictable else {
                                 try await store.completeKeepDownloadedAction(itemID: id, token: token); continue
                             }
@@ -179,6 +180,10 @@ extension AppModel {
                     for id in releases {
                         guard let batch = try await store.releaseSpaceBatch(itemID: id, limit: 32) else { continue }
                         let releaseScope = try await store.item(id: id)
+                        if releaseScope == nil && batch.ids.isEmpty,
+                           try await store.finishReleaseSpaceAction(itemID: id, token: batch.token, failureCount: 0, onlyIfDeleted: true) {
+                            continue
+                        }
                         self?.availabilityActionMessage = "正在释放空间，进度已保存"
                         let rootURL = try await manager.boundedUserVisibleURL(for: .rootContainer)
                         let observationRevision = try await store.localObservationRevision()
@@ -282,7 +287,7 @@ extension AppModel {
                             let progress = try await store.releaseProgress(actionID: id)
                             self?.availabilityActionMessage = progress?.statusText
                             if batch.ids.isEmpty {
-                                try await store.deferAvailabilityAction(itemID: id, kind: "release", token: batch.token, failed: false)
+                                try await store.deferAvailabilityAction(itemID: id, kind: "release", token: batch.token, failed: false, idleDelay: releaseScope == nil ? 60 : 2)
                             }
                         }
                     }
@@ -393,12 +398,8 @@ extension AppModel {
     func startPinnedFileRepair(manager: NSFileProviderManager) {
         guard pinnedFileRepairTasks.isEmpty else { return }
         let pinStoreProvider = PinnedRepairStoreProvider()
-        // Coordinated reads occupy File Provider jobs before our extension's
-        // admission controller can see a foreground open. Do not equate the
-        // transport connection budget with the number of eager pin readers.
-        // Keep one bounded background reader. Native automatic requests have
-        // their own callback, so two app readers could occupy the remaining
-        // system jobs before an explicit open can even enter our extension.
+        // Pipeline native scheduling in pairs, but perform at most one forced
+        // coordinated read. Leave native callbacks available for Finder opens.
         pinnedFileRepairTasks = (0..<1).map { _ in
             Task { [weak self] in
                 let wake = AvailabilityWakeSignal()
@@ -418,26 +419,31 @@ extension AppModel {
                             try await wake.sleep(for: .seconds(15)); continue
                         }
                         let pinStore = try await pinStoreProvider.store()
-                        let candidates = try await pinStore.reserveMissingPinnedFiles(limit: 1)
-                        for candidate in candidates {
-                            do {
+                        let candidates = try await pinStore.reserveMissingPinnedFiles(limit: 2)
+                        let scheduled = candidates.map { candidate in
+                            Task { () throws -> URL? in
                                 try Task.checkCancellation()
                                 guard let expected = try await pinStore.item(id: candidate.remoteID),
                                       expected.availabilityPolicy == .keepDownloaded,
-                                      expected.relativePath == candidate.relativePath,
-                                      expected.size == candidate.expectedSize,
-                                      candidate.attempt?.expectedETag == expected.eTag,
-                                      candidate.attempt?.expectedCTag == expected.cTag else { continue }
+                                      expected.relativePath == candidate.relativePath, expected.size == candidate.expectedSize,
+                                      expected.eTag == candidate.expectedETag, expected.cTag == candidate.attempt?.expectedCTag
+                                else { return nil }
                                 let id = NSFileProviderItemIdentifier(candidate.remoteID)
-                                // Acknowledgement only schedules the actual file. It
-                                // does not prove completion or recursive materialization.
-                                let url = try await Self.pinnedRepairRequests.request(key: candidate.remoteID, maximumForCaller: 1) { completion in
+                                return try await Self.pinnedRepairRequests.request(key: candidate.remoteID, maximumForCaller: 2) { completion in
                                     PinnedSystemDownload.start(download: { @Sendable callback in
                                         manager.requestDownloadForItem(withIdentifier: id, completionHandler: callback)
                                     }, resolve: { @Sendable callback in
                                         manager.getUserVisibleURL(for: id, completionHandler: callback)
                                     }, completion: completion)
                                 }
+                            }
+                        }
+                        defer { scheduled.forEach { $0.cancel() } }
+                        for (candidate, request) in zip(candidates, scheduled) {
+                            do {
+                                try Task.checkCancellation()
+                                guard let url = try await request.value,
+                                      try await pinStore.item(id: candidate.remoteID)?.availabilityPolicy == .keepDownloaded else { continue }
                                 try await PinnedFileMaterializer(url: url, expectedSize: candidate.expectedSize).materialize()
                                 try Task.checkCancellation()
                                 if let attempt = candidate.attempt,
@@ -464,7 +470,12 @@ extension AppModel {
                             }
                             catch {
                                 if let attempt = candidate.attempt {
-                                    _ = try? await pinStore.markHydrationFailed(attempt: attempt, error: error.localizedDescription)
+                                    let mapped = NASProviderErrorPolicy.map(error) as NSError
+                                    if NASProviderErrorPolicy.downloadWaitsForConnection(mapped) || NASProviderErrorPolicy.downloadWasCancelled(mapped) {
+                                        _ = try? await pinStore.deferHydrationAttempt(attempt)
+                                    } else {
+                                        _ = try? await pinStore.markHydrationFailed(attempt: attempt, error: error.localizedDescription)
+                                    }
                                 }
                             }
                         }
@@ -1119,7 +1130,7 @@ extension AppModel {
                     if pendingTracker == nil { pendingTracker = PendingSetTracker { manager.enumeratorForPendingItems() } }
                     guard let pendingTracker else { continue }
                     let reader = try await pendingTracker.read(timeoutSeconds: 20)
-                    pollSchedule.didSucceed(isCapped: reader.isMaximumSizeReached)
+                    pollSchedule.didSucceed(isCapped: reader.isMaximumSizeReached, isEmpty: reader.snapshot.identifiers.isEmpty)
                     let identifiers = Set(reader.snapshot.identifiers)
                     try Task.checkCancellation()
                     self?.systemPendingCount = identifiers.count
@@ -1183,6 +1194,13 @@ extension AppModel {
         telemetryTask = Task { [weak self] in
             var previous: [String: (Int64, Date)] = [:]
             var lastProgressRefresh = Date.distantPast
+            var lastActivityRevision: String?
+            var lastLocalRevision: Int64?
+            let wake = self?.telemetryWake ?? AvailabilityWakeSignal()
+            let availToken = BinDriveDarwinSignal.observe(.availabilityChanged) { wake.signal() }
+            let pendingToken = BinDriveDarwinSignal.observe(.pendingChanged) { wake.signal() }
+            let matToken = BinDriveDarwinSignal.observe(.materializedChanged) { wake.signal() }
+            defer { _ = (availToken, pendingToken, matToken) }
             // Opening the SQLite store used to happen once per second here.
             // Reuse one handle and rebuild it only after a failure.
             var store: MetadataStore?
@@ -1194,84 +1212,110 @@ extension AppModel {
                         ), readOnly: true)
                     }
                     guard let store else { continue }
-                    let downloads = try await store.recentTransfers(direction: .download, limit: 30, reconcileRetiredStatus: true)
-                    let uploads = try await store.recentTransfers(direction: .upload, limit: 30, reconcileRetiredStatus: true)
-                    let current = try await store.transfersForFileProviderBadges(includeCompleted: false)
-                    self?.currentTransfers = current
-                    var summary = try await store.pendingTransferSummary()
-                    // The backlog scan touches the journal database; recompute
-                    // it once a minute instead of on every dashboard tick.
-                    if Date().timeIntervalSince(self?.lastBacklogRead ?? .distantPast) >= 60,
-                       let storage = try? BinDrivePaths.localUploadDirectoryURL(),
-                       let backlog = LocalUploadBacklog.summary(storageDirectory: storage) {
-                        self?.lastBacklogRead = Date()
-                        self?.cachedBacklog = backlog
-                    }
-                    if let backlog = self?.cachedBacklog {
-                        // The journal holds files macOS already handed us but
-                        // no lane has started; without them the dashboard hides
-                        // most of the real backlog.
-                        summary = summary.addingQueuedUploads(files: backlog.files, bytes: backlog.bytes)
-                    }
-                    self?.pendingTransferSummary = summary
-                    var namespaceActivities = try await store.recentNamespaceActivities(limit: 30)
-                    let prefix = "kernel:"
-                    let ids = namespaceActivities.filter { $0.kind == .delete && $0.status == .failed && $0.id.hasPrefix(prefix) }
-                        .map { String($0.id.dropFirst(prefix.count)) }
-                    if !ids.isEmpty, let held = try? await self?.localUploadRuntime?.heldDeletionIDs(ids) {
-                        for index in namespaceActivities.indices where namespaceActivities[index].kind == .delete {
-                            let id = namespaceActivities[index].id
-                            namespaceActivities[index].isHeldForReview = id.hasPrefix(prefix) && held.contains(String(id.dropFirst(prefix.count)))
-                        }
-                    }
                     let now = Date()
+                    let popoverOpen = self?.isMenuPopoverOpen == true
                     self?.systemTransferInProgress = [self?.systemDownloadProgress, self?.systemUploadProgress]
-                        .compactMap { $0 }.contains { !$0.isFinished && !$0.isCancelled }
-                    // 看板数字直接读数据库，不再等“物化集合枚举”。那个枚举在
-                    // 几十万项时会超时，导致「保留本地 / 目录索引 / 本地已下载」
-                    // 永远停在核对中。
-                    if now.timeIntervalSince(lastProgressRefresh) >= 10 {
-                        self?.overallDownloadProgress = try await store.pinnedDownloadProgress()
-                        self?.nasIndexedItemCount = try await store.currentSnapshot().items
-                        self?.nasIndexedTotalBytes = try? await store.totalIndexedFileBytes()
-                        let materialized = try await store.currentLocalMaterializedSummary()
-                        self?.localDownloadedFileCount = materialized.fileCount
-                        self?.localDownloadedBytes = materialized.totalBytes
-                        lastProgressRefresh = now
-                    }
-                    func activeSpeed(_ records: [TransferRecord]) -> Int64 {
-                        records.filter { $0.status == .active }.reduce(0) { total, record in
-                            guard let old = previous[record.id] else { return total }
-                            let seconds = max(now.timeIntervalSince(old.1), 0.1)
-                            return total + max(Int64(Double(record.transferredBytes - old.0) / seconds), 0)
+                        .compactMap { $0 }.contains {
+                            ($0.totalUnitCount > 0 || ($0.fileTotalCount ?? 0) > 0) && !$0.isFinished && !$0.isCancelled
+                        }
+                    let activityRev = try await store.transferActivityRevision()
+                    let localRev = try await store.localObservationRevision()
+                    let summaryIdle = (self?.pendingTransferSummary?.totalFiles ?? 1) == 0
+                        && (self?.currentTransfers.isEmpty ?? false)
+                        && (self?.nasDownloadBytesPerSecond ?? 0) == 0
+                        && (self?.nasUploadBytesPerSecond ?? 0) == 0
+                    let revisionsUnchanged = lastActivityRevision == activityRev && lastLocalRevision == localRev
+                    let progressRefreshInterval: TimeInterval = (popoverOpen || !summaryIdle) ? 10 : 60
+                    let shouldRefreshProgress = now.timeIntervalSince(lastProgressRefresh) >= progressRefreshInterval
+
+                    if popoverOpen || !revisionsUnchanged || !summaryIdle || shouldRefreshProgress {
+                        if popoverOpen || !revisionsUnchanged || !summaryIdle {
+                            let downloads = try await store.recentTransfers(direction: .download, limit: 30, reconcileRetiredStatus: true)
+                            let uploads = try await store.recentTransfers(direction: .upload, limit: 30, reconcileRetiredStatus: true)
+                            let current = try await store.transfersForFileProviderBadges(includeCompleted: false)
+                            self?.currentTransfers = current
+                            var summary = try await store.pendingTransferSummary()
+                            // The backlog scan touches the journal database; recompute
+                            // it once a minute instead of on every dashboard tick.
+                            if now.timeIntervalSince(self?.lastBacklogRead ?? .distantPast) >= 60,
+                               let storage = try? BinDrivePaths.localUploadDirectoryURL(),
+                               let backlog = LocalUploadBacklog.summary(storageDirectory: storage) {
+                                self?.lastBacklogRead = now
+                                self?.cachedBacklog = backlog
+                            }
+                            if let backlog = self?.cachedBacklog {
+                                // The journal holds files macOS already handed us but
+                                // no lane has started; without them the dashboard hides
+                                // most of the real backlog.
+                                summary = summary.addingQueuedUploads(files: backlog.files, bytes: backlog.bytes)
+                            }
+                            self?.pendingTransferSummary = summary
+                            var namespaceActivities = try await store.recentNamespaceActivities(limit: 30)
+                            let prefix = "kernel:"
+                            let ids = namespaceActivities.filter { $0.kind == .delete && $0.status == .failed && $0.id.hasPrefix(prefix) }
+                                .map { String($0.id.dropFirst(prefix.count)) }
+                            if !ids.isEmpty, let held = try? await self?.localUploadRuntime?.heldDeletionIDs(ids) {
+                                for index in namespaceActivities.indices where namespaceActivities[index].kind == .delete {
+                                    let id = namespaceActivities[index].id
+                                    namespaceActivities[index].isHeldForReview = id.hasPrefix(prefix) && held.contains(String(id.dropFirst(prefix.count)))
+                                }
+                            }
+                            func activeSpeed(_ records: [TransferRecord]) -> Int64 {
+                                records.filter { $0.status == .active }.reduce(0) { total, record in
+                                    guard let old = previous[record.id] else { return total }
+                                    let seconds = max(now.timeIntervalSince(old.1), 0.1)
+                                    return total + max(Int64(Double(record.transferredBytes - old.0) / seconds), 0)
+                                }
+                            }
+                            // 小文件在两次采样之间就传完了，只看“进行中”的增量会长期显示 0 KB/s；
+                            // 用最近窗口内已完成字节数兜底，两者取较大值。
+                            let windowStart = now.addingTimeInterval(-20)
+                            let finished = (try? await store.completedTransferBytes(since: windowStart)) ?? (upload: 0, download: 0)
+                            let windowSeconds = 20.0
+                            let finishedUploadRate = Int64(Double(finished.upload) / windowSeconds)
+                            let finishedDownloadRate = Int64(Double(finished.download) / windowSeconds)
+                            self?.nasDownloadBytesPerSecond = max(activeSpeed(current.filter { $0.direction == .download }), finishedDownloadRate)
+                            self?.nasUploadBytesPerSecond = max(activeSpeed(current.filter { $0.direction == .upload }), finishedUploadRate)
+                            self?.nasDownloadTransfers = downloads
+                            self?.nasUploadTransfers = uploads
+                            self?.nasNamespaceActivities = namespaceActivities
+                            self?.hasRecentTransferFailure = current.contains { $0.requiresAttention }
+                            if let summary = try? await store.retainedRecoveryCopySummary() {
+                                self?.recoveryCopyMessage = "已记录 \(summary.count) 份 · \(ByteCountFormatter.string(fromByteCount: summary.bytes, countStyle: .file))（不含旧版本副本）"
+                            }
+                            for record in current { previous[record.id] = (record.transferredBytes, now) }
+                            let currentIDs = Set(current.map(\.id))
+                            previous = previous.filter { currentIDs.contains($0.key) }
+                            lastActivityRevision = activityRev
+                            lastLocalRevision = localRev
+                        }
+                        // 看板数字直接读数据库，不再等“物化集合枚举”。那个枚举在
+                        // 几十万项时会超时，导致「保留本地 / 目录索引 / 本地已下载」
+                        // 永远停在核对中。
+                        if shouldRefreshProgress {
+                            self?.overallDownloadProgress = try await store.pinnedDownloadProgress()
+                            self?.nasIndexedItemCount = try await store.currentSnapshot().items
+                            self?.nasIndexedTotalBytes = try? await store.totalIndexedFileBytes()
+                            let materialized = try await store.currentLocalMaterializedSummary()
+                            self?.localDownloadedFileCount = materialized.fileCount
+                            self?.localDownloadedBytes = materialized.totalBytes
+                            lastProgressRefresh = now
                         }
                     }
-                    // 小文件在两次采样之间就传完了，只看“进行中”的增量会长期显示 0 KB/s；
-                    // 用最近窗口内已完成字节数兜底，两者取较大值。
-                    let windowStart = now.addingTimeInterval(-20)
-                    let finished = (try? await store.completedTransferBytes(since: windowStart)) ?? (upload: 0, download: 0)
-                    let windowSeconds = 20.0
-                    let finishedUploadRate = Int64(Double(finished.upload) / windowSeconds)
-                    let finishedDownloadRate = Int64(Double(finished.download) / windowSeconds)
-                    self?.nasDownloadBytesPerSecond = max(activeSpeed(current.filter { $0.direction == .download }), finishedDownloadRate)
-                    self?.nasUploadBytesPerSecond = max(activeSpeed(current.filter { $0.direction == .upload }), finishedUploadRate)
-                    self?.nasDownloadTransfers = downloads
-                    self?.nasUploadTransfers = uploads
-                    self?.nasNamespaceActivities = namespaceActivities
-                    self?.hasRecentTransferFailure = current.contains { $0.requiresAttention }
-                    if let summary = try? await store.retainedRecoveryCopySummary() {
-                        self?.recoveryCopyMessage = "已记录 \(summary.count) 份 · \(ByteCountFormatter.string(fromByteCount: summary.bytes, countStyle: .file))（不含旧版本副本）"
-                    }
-                    for record in current { previous[record.id] = (record.transferredBytes, now) }
-                    let currentIDs = Set(current.map(\.id))
-                    previous = previous.filter { currentIDs.contains($0.key) }
                     self?.telemetryErrors.removeValue(forKey: "传输状态")
                 } catch {
                     if Task.isCancelled { break }
                     store = nil
+                    lastActivityRevision = nil
+                    lastLocalRevision = nil
                     self?.reportTelemetryFailure(error, source: "传输状态")
                 }
-                try? await Task.sleep(for: .seconds(1))
+                let activeNow = (self?.isMenuPopoverOpen == true)
+                    || (self?.hasActiveFileTransfer == true)
+                    || ((self?.pendingTransferSummary?.totalFiles ?? 0) > 0)
+                    || ((self?.nasDownloadBytesPerSecond ?? 0) > 0)
+                    || ((self?.nasUploadBytesPerSecond ?? 0) > 0)
+                do { try await wake.sleep(for: activeNow ? .seconds(1) : .seconds(15)) } catch { break }
             }
         }
     }

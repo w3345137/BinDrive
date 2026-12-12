@@ -9,6 +9,7 @@ import (
 	"errors"
 	"log"
 	"path"
+	"time"
 )
 
 // IssueAuditedNamespaceRevision binds an already published NAS namespace identity to
@@ -30,7 +31,10 @@ func (c *ObjectCatalog) IssueAuditedNamespaceRevision(ctx context.Context, clien
 	if fresh.Kind != "file" || fresh.Device != frozen.Device || fresh.Inode != frozen.Inode || !objectHash(fresh.PhysicalID) {
 		return empty, ErrConflict
 	}
-	if !metadataComplete || metadata != frozen {
+	// A fresh observation can share a coarse filesystem timestamp with an
+	// immediately following same-size edit. Don't issue from metadata alone
+	// during that interval, including on retries of an already issued ID.
+	if !metadataComplete || metadata != frozen || time.Since(time.Unix(0, fresh.CTime)) < time.Second {
 		log.Printf("takeover rehash object=%s size=%d", id, fresh.Size)
 		// A content proof cannot identify a replacement or authorize overwriting a change.
 		checked, e := c.observeImportBody(ctx, fresh)

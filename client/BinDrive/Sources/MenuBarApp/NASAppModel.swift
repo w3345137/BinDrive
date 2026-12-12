@@ -70,13 +70,13 @@ final class AppModel {
         telemetryErrorTimes.removeValue(forKey: source)
     }
     var syncFolderOpenError: String?
-    var tailscaleConnectionMessage = "正在启动应用内连接"
-    var tailscaleAuthorizationURL: URL?
-    /// 外网访问（Tailscale 组网）开关。老用户默认延续开启（本机已有组网状态），
-    /// 新用户默认关闭——避免首次使用第一天就被要求注册第三方账号。
+    var tunnelConnectionMessage = "正在启动应用内连接"
+    var tunnelAuthorizationURL: URL?
+    /// 外网访问（自建 tsnet 隧道）开关。老用户默认延续开启（本机已有组网状态），
+    /// 新用户默认关闭——避免首次使用第一天就被要求额外配置外网访问。
     var isRemoteAccessEnabled = false
-    /// NAS 的 tailnet 地址（host:port），供首次配置引导与外网访问状态卡展示与修改
-    var tailscaleTarget = ""
+    /// NAS 的远程组网地址（host:port），供首次配置引导与外网访问状态卡展示与修改
+    var tunnelTarget = ""
 
     nonisolated static let remoteAccessEnabledDefaultsKey = "BinDrive.NAS.remoteAccessEnabled"
     /// 上次成功接入的同步根（sharePath），用于检测同步范围变更并触发重建。
@@ -90,10 +90,10 @@ final class AppModel {
         stored ?? priorStateExists
     }
 
-    nonisolated static func priorTailscaleStateExists(fileManager: FileManager = .default) -> Bool {
+    nonisolated static func priorTunnelStateExists(fileManager: FileManager = .default) -> Bool {
         let candidates = [
-            try? BinDrivePaths.tailscaleRuntimeURL(fileManager: fileManager),
-            try? BinDrivePaths.tailscaleTargetURL(fileManager: fileManager),
+            try? BinDrivePaths.remoteTunnelRuntimeURL(fileManager: fileManager),
+            try? BinDrivePaths.remoteTunnelTargetURL(fileManager: fileManager),
         ]
         return candidates.contains { url in
             url.map { fileManager.fileExists(atPath: $0.path) } ?? false
@@ -106,12 +106,12 @@ final class AppModel {
     ) -> Bool {
         resolveRemoteAccessEnabled(
             stored: defaults.object(forKey: remoteAccessEnabledDefaultsKey) as? Bool,
-            priorStateExists: priorTailscaleStateExists(fileManager: fileManager)
+            priorStateExists: priorTunnelStateExists(fileManager: fileManager)
         )
     }
 
-    /// 引导卡输入的 NAS tailnet 地址规整：去掉空白，要求 host:port 形态。
-    nonisolated static func normalizedTailscaleTarget(_ raw: String) -> String? {
+    /// 引导卡输入的 NAS 组网地址规整：去掉空白，要求 host:port 形态。
+    nonisolated static func normalizedTunnelTarget(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let colon = trimmed.lastIndex(of: ":"),
               colon > trimmed.startIndex, colon < trimmed.index(before: trimmed.endIndex),
@@ -133,12 +133,19 @@ final class AppModel {
     var systemTransferInProgress = false
     @ObservationIgnored var systemPendingIdentifiers: Set<String>?
     @ObservationIgnored var systemUploadPendingIdentifiers: Set<String>?
-    @ObservationIgnored var systemUploadStatusDetails: [String: String] = [:]
+    var systemUploadStatusDetails: [String: String] = [:]
     var systemPendingObservedAt: Date?
     @ObservationIgnored var systemSyncTelemetryTask: Task<Void, Never>?
     @ObservationIgnored var systemDownloadProgress: Progress?
     @ObservationIgnored var systemUploadProgress: Progress?
     @ObservationIgnored var localUploadRuntime: NASLocalUploadRuntime?
+    @ObservationIgnored let telemetryWake = AvailabilityWakeSignal()
+    @ObservationIgnored var isMenuPopoverOpen = false
+
+    func setMenuPopoverOpen(_ open: Bool) {
+        isMenuPopoverOpen = open
+        if open { telemetryWake.signal() }
+    }
 
     var dashboardActivities: [NASDashboardActivity] {
         (nasDownloadTransfers + nasUploadTransfers).map(NASDashboardActivity.transfer)
@@ -183,10 +190,14 @@ final class AppModel {
         systemPendingObservedAt.map { Date().timeIntervalSince($0) < Self.systemPendingFreshnessInterval } == true ? systemPendingCount : nil
     }
 
+    var finderUploadErrors: [String: String] {
+        dashboardSystemPendingCount == nil ? [:] : systemUploadStatusDetails
+    }
+
     var dashboardSyncStatus: DashboardSyncStatus {
         DashboardSyncStatus.resolve(
             connected: nasDomainEnabled && transportReady, paused: isPaused,
-            failed: phase == .error || hasRecentTransferFailure || hasFileChangesNeedingAttention || kernelLaneIssue != nil
+            failed: !finderUploadErrors.isEmpty || phase == .error || hasRecentTransferFailure || hasFileChangesNeedingAttention || kernelLaneIssue != nil
                 || telemetryErrors["本地上传控制层"] != nil,
             transferring: currentTransfers.contains { $0.status == .active },
             maintaining: nasIndexBuildInProgress || nasManifestImportInProgress || keepDownloadedDiscoveryInProgress
@@ -202,6 +213,9 @@ final class AppModel {
     var syncIssueText: String? {
         if let failure = currentTransfers.first(where: { $0.requiresAttention && $0.errorMessage != nil }) {
             return (failure.relativePath as NSString).lastPathComponent + " · " + (failure.errorMessage ?? "")
+        }
+        if let first = finderUploadErrors.values.min() {
+            return "Finder 有 \(finderUploadErrors.count) 项待处理 · " + first
         }
         return kernelLaneIssue ?? telemetryErrors["本地上传控制层"]
     }
@@ -226,7 +240,7 @@ final class AppModel {
             return nasConnectionMessage.contains("正在连接") ? "连接中" : "未连接"
         }
         if isRemoteAccessEnabled {
-            let head = tailscaleConnectionMessage.components(separatedBy: " · ").first ?? ""
+            let head = tunnelConnectionMessage.components(separatedBy: " · ").first ?? ""
             if ["IPv6 直连", "IPv4 直连", "UDP 中继", "TCP 中继", "等待设备授权"].contains(head) {
                 return head
             }
@@ -323,10 +337,10 @@ final class AppModel {
         }
     }
 
-    var tailscaleHelperProcess: Process?
-    var tailscaleLaunchTask: Task<Void, Never>?
-    var tailscaleMonitorTask: Task<Void, Never>?
-    var tailscaleRestartTask: Task<Void, Never>?
+    var tunnelHelperProcess: Process?
+    var tunnelLaunchTask: Task<Void, Never>?
+    var tunnelMonitorTask: Task<Void, Never>?
+    var tunnelRestartTask: Task<Void, Never>?
     var nasConfigurationTask: Task<Void, Never>?
     var telemetryTask: Task<Void, Never>?
     var localPresenceTask: Task<Void, Never>?
@@ -356,7 +370,7 @@ final class AppModel {
     var nasIndexBuildInProgress = false
     var nasManifestImportInProgress = false
     var isQuitting = false
-    var tailscaleRecovery = TailscaleRecoveryPolicy()
+    var tunnelRecovery = RemoteTunnelRecoveryPolicy()
 
     static let nasDomain = NSFileProviderDomain(
         identifier: NSFileProviderDomainIdentifier(BinDrivePaths.nasDomainIdentifier),
@@ -764,12 +778,12 @@ final class AppModel {
         }
         #endif
         isRemoteAccessEnabled = Self.resolveRemoteAccessEnabled()
-        tailscaleTarget = (try? String(contentsOf: BinDrivePaths.tailscaleTargetURL(), encoding: .utf8))?
+        tunnelTarget = (try? String(contentsOf: BinDrivePaths.remoteTunnelTargetURL(), encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if isRemoteAccessEnabled {
-            startTailscaleHelper()
+            startTunnelHelper()
         } else {
-            tailscaleConnectionMessage = "外网访问已关闭"
+            tunnelConnectionMessage = "外网访问已关闭"
         }
         nasConfigurationTask = Task { [weak self] in
             await self?.configureNASWithRetry()
@@ -783,7 +797,7 @@ final class AppModel {
         MenuBarSyncStatus.resolve(transfers: currentTransfers,
             connected: nasDomainEnabled && transportReady, paused: isPaused,
             maintaining: nasIndexBuildInProgress || nasManifestImportInProgress || keepDownloadedDiscoveryInProgress,
-            failed: phase == .error || hasRecentTransferFailure || hasFileChangesNeedingAttention || kernelLaneIssue != nil,
+            failed: !finderUploadErrors.isEmpty || phase == .error || hasRecentTransferFailure || hasFileChangesNeedingAttention || kernelLaneIssue != nil,
             changingFiles: hasActiveFileChanges || (systemTransferInProgress && (dashboardSystemPendingCount ?? 0) > 0),
             waitingForRetry: hasActivitiesWaitingForRetry,
             pendingCount: dashboardSystemPendingCount, pendingCountIsLimited: systemPendingCountIsLimited)
@@ -844,19 +858,59 @@ final class AppModel {
         }
     }
 
-    /// 主动向系统释放传输限流并触发 File Provider 重新检查待同步任务。
+    /// 主动向系统释放传输限流、清理陈旧传输报错，并重新拉起最近失败的按需下载。
     func retryAllSyncIssues() {
         guard !isPaused, !isRetryingSync,
               let manager = NSFileProviderManager(for: Self.nasDomain) else { return }
         isRetryingSync = true
         Task { [weak self] in
             defer { self?.isRetryingSync = false }
-            for code: NSFileProviderError.Code in [.serverUnreachable, .notAuthenticated, .cannotSynchronize] {
-                guard !SyncPauseState.isPaused else { break }
-                let error = NSError(domain: NSFileProviderErrorDomain, code: code.rawValue)
-                try? await BoundedCallback.wait { manager.signalErrorResolved(error, completionHandler: $0) }
+            let now = Date()
+            var failedDownloadPaths: [String] = []
+            if let store = try? await MetadataStore.open(databaseURL: BinDrivePaths.metadataDatabaseURL(
+                domainIdentifier: BinDrivePaths.nasDomainIdentifier
+            )) {
+                _ = try? await store.reconcileRecoveredTransportPresentation(before: now)
+                failedDownloadPaths = (try? await store.retireFailedDownloadsForManualRetry(before: now, limit: 20)) ?? []
+                if let current = try? await store.transfersForFileProviderBadges(includeCompleted: false) {
+                    self?.currentTransfers = current
+                    self?.hasRecentTransferFailure = current.contains { $0.requiresAttention }
+                }
+            }
+            BinDriveDarwinSignal.post(.availabilityChanged)
+
+            // 并发且短超时通知系统解除限流，避免 fileproviderd 繁忙时把按钮卡死 45–90 秒。
+            let codes: [NSFileProviderError.Code] = [.serverUnreachable, .notAuthenticated, .cannotSynchronize]
+            await withTaskGroup(of: Void.self) { group in
+                for code in codes {
+                    group.addTask {
+                        guard !SyncPauseState.isPaused else { return }
+                        let error = NSError(domain: NSFileProviderErrorDomain, code: code.rawValue)
+                        try? await BoundedCallback.wait(seconds: 4) {
+                            manager.signalErrorResolved(error, completionHandler: $0)
+                        }
+                    }
+                }
             }
             guard !SyncPauseState.isPaused else { return }
+
+            // 对失败的按需下载主动重新请求系统下载，而不是只发不会重下按需文件的 signalErrorResolved。
+            if !failedDownloadPaths.isEmpty,
+               let root = try? await BoundedValueCallback<URL>.wait(seconds: 4, start: { completion in
+                   manager.getUserVisibleURL(for: .rootContainer, completionHandler: completion)
+               }) {
+                let paths = failedDownloadPaths
+                try? await LocalFileWork.run {
+                    let accessed = root.startAccessingSecurityScopedResource()
+                    defer { if accessed { root.stopAccessingSecurityScopedResource() } }
+                    for relativePath in paths {
+                        let target = root.appending(path: relativePath, directoryHint: .notDirectory)
+                        if FileManager.default.fileExists(atPath: target.path) {
+                            try? FileManager.default.startDownloadingUbiquitousItem(at: target)
+                        }
+                    }
+                }
+            }
             manager.signalEnumerator(for: .workingSet, completionHandler: { _ in })
             manager.signalEnumerator(for: .rootContainer, completionHandler: { _ in })
         }
@@ -899,8 +953,8 @@ final class AppModel {
         }
     }
 
-    func openTailscaleAuthorization() {
-        if let tailscaleAuthorizationURL { NSWorkspace.shared.open(tailscaleAuthorizationURL) }
+    func openTunnelAuthorization() {
+        if let tunnelAuthorizationURL { NSWorkspace.shared.open(tunnelAuthorizationURL) }
     }
 
     func openDiagnosticsFolder() {
@@ -915,9 +969,9 @@ final class AppModel {
     func prepareForTermination() async {
         guard !isQuitting else { return }
         isQuitting = true
-        tailscaleLaunchTask?.cancel()
-        tailscaleMonitorTask?.cancel()
-        tailscaleRestartTask?.cancel()
+        tunnelLaunchTask?.cancel()
+        tunnelMonitorTask?.cancel()
+        tunnelRestartTask?.cancel()
         nasConfigurationTask?.cancel()
         telemetryTask?.cancel()
         systemSyncTelemetryTask?.cancel()
@@ -939,7 +993,7 @@ final class AppModel {
         legacyNamespaceReplayTask?.cancel()
         if let runtime = localUploadRuntime { await runtime.stop() }
         localUploadRuntime = nil
-        tailscaleHelperProcess?.terminate()
+        tunnelHelperProcess?.terminate()
     }
 
     func configureNASWithRetry() async {
@@ -970,7 +1024,7 @@ final class AppModel {
               let material = try NASServicePairingStore.load(scopeID: source.scope) else { throw KernelError.wrongScope }
         _ = try PreparedNamespaceStore(directory: kernel, scope: source.scope,
             domain: source.domain, client: material.profile.clientID)
-        let runtime = material.profile.transport == "lan" ? nil : try BinDriveTailscaleRuntimeStore.load()
+        let runtime = material.profile.transport == "lan" ? nil : try BinDriveTunnelRuntimeStore.load()
         let client = try material.routedClient(runtime: runtime, expectedScope: source.scope)
         let health = try await client.health(scopeID: source.scope,
             clientID: material.profile.clientID, expectedServiceID: material.profile.serviceID)
@@ -1151,7 +1205,7 @@ final class AppModel {
     /// no longer matches the stored pin — the rotation signature.
     static func detectCertificateChange() async -> NASCertificateTrustChange? {
         guard let configuration = try? SharedNASConfigurationStore.loadConfiguration() else { return nil }
-        let runtimeEndpoint = (try? BinDriveTailscaleRuntimeStore.load())?.remoteBaseURL
+        let runtimeEndpoint = (try? BinDriveTunnelRuntimeStore.load())?.remoteBaseURL
         var endpoints: [URL] = []
         for endpoint in [runtimeEndpoint, configuration.remoteBaseURL, configuration.localBaseURL].compactMap({ $0 })
             where !endpoints.contains(endpoint) {
@@ -1530,9 +1584,9 @@ struct NASPendingSetPollSchedule {
         retryDelay = min(300, max(30, retryDelay * 2))
         retryNotBefore = now + retryDelay
     }
-    mutating func didSucceed(isCapped: Bool = false) {
+    mutating func didSucceed(isCapped: Bool = false, isEmpty: Bool = false) {
         retryDelay = 0; retryNotBefore = 0
-        minimumInterval = isCapped ? 60 : 15
+        minimumInterval = isCapped || isEmpty ? 60 : 15
     }
 }
 

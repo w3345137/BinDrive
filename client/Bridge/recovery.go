@@ -251,3 +251,28 @@ func (c *Client) RepairNetwork() error {
 	c.record("network", "rebind", "", time.Since(started), failureKind(requestFailure(err)))
 	return requestFailure(err)
 }
+
+// RebindNetwork refreshes UDP/STUN sockets immediately after iOS foreground
+// transitions or physical interface changes so suspended sockets do not strand
+// media traffic on DERP relay.
+func (c *Client) RebindNetwork() error {
+	if c == nil || c.server == nil {
+		return nil
+	}
+	c.mu.Lock()
+	if !c.lastRebind.IsZero() && time.Since(c.lastRebind) < 1500*time.Millisecond {
+		c.mu.Unlock()
+		return nil
+	}
+	c.lastRebind = time.Now()
+	c.mu.Unlock()
+	started := time.Now()
+	ctx, cancel := c.metadataContext(3 * time.Second)
+	defer cancel()
+	lc, err := c.server.LocalClient()
+	if err == nil {
+		err = lc.DebugAction(ctx, "rebind")
+	}
+	c.record("network", "rebind-immediate", "", time.Since(started), failureKind(requestFailure(err)))
+	return requestFailure(err)
+}

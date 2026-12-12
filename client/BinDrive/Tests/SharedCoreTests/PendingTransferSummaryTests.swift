@@ -9,6 +9,38 @@ final class PendingTransferSummaryTests: XCTestCase {
         return (folder, try MetadataStore(databaseURL: folder.appendingPathComponent("metadata.sqlite")))
     }
 
+    func testPinnedFinderMetadataIsNeitherReservedNorCountedAndKeepsHistory() async throws {
+        let (folder, store) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let root = RemoteDriveItem(id: "root", parentID: nil, name: "root", relativePath: "", isFolder: true,
+            isRoot: true, isDeleted: false, size: 0, modifiedAt: nil, eTag: nil, cTag: nil, quickXorHash: nil)
+        let files = [".DS_Store", ".DS_Store 143", ".DS_Store 143.pdf"].map { name in
+            RemoteDriveItem(id: name, parentID: "root", name: name, relativePath: name, isFolder: false,
+                isRoot: false, isDeleted: false, size: 12, modifiedAt: nil, eTag: "1", cTag: nil,
+                quickXorHash: nil, availabilityPolicy: .keepDownloaded)
+        }
+        try await store.beginRefresh(copyCurrentSnapshot: false)
+        try await store.ingestIntoStaging([root] + files)
+        _ = try await store.commitRefresh(deltaLink: URL(string: "bindrive-nas://cache")!, rootID: "root")
+        // Simulate work queued by a build that did not apply the exclusion.
+        try await store.execute("""
+            INSERT OR REPLACE INTO hydration_queue(remote_id,relative_path,expected_size,status)
+            VALUES ('.DS_Store 143','.DS_Store 143',12,'failed')
+            """)
+        let retries = try await store.reserveHydrationCandidates(limit: 10)
+        XCTAssertFalse(retries.contains { $0.relativePath == ".DS_Store 143" })
+        let transfer = try await store.startTransfer(direction: .download, relativePath: ".DS_Store 143", totalBytes: 12)
+        try await store.failTransfer(id: transfer, error: "offline")
+        let pending = try await store.pendingTransferSummary()
+        XCTAssertEqual(pending.downloadFiles, 1)
+        XCTAssertEqual(pending.failedFiles, 0)
+        let batch = try await store.reserveMissingPinnedFiles(limit: 3)
+        XCTAssertEqual(batch.map(\.relativePath), [".DS_Store 143.pdf"])
+        let history = try await store.recentTransfers(direction: .download, limit: 5)
+        XCTAssertEqual(history.first?.id, transfer)
+        XCTAssertFalse(NASUploadPolicy.keepsLocalOnly(name: ".DS_Store 143", isFolder: true))
+    }
+
     func testCachedReaderTracksCrossConnectionProgressPolicyAndPresence() async throws {
         let (folder, writer) = try fixture()
         defer { try? FileManager.default.removeItem(at: folder) }

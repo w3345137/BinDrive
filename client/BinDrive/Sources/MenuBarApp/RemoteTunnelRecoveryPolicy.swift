@@ -2,7 +2,7 @@ import Foundation
 import BinDriveCore
 
 /// Uses monotonic time so sleep and wall-clock changes cannot create a restart loop.
-struct TailscaleRecoveryPolicy {
+struct RemoteTunnelRecoveryPolicy {
     private var failureSince: TimeInterval?
     private var healthySince: TimeInterval?
     private var lastProbe: String?
@@ -10,7 +10,7 @@ struct TailscaleRecoveryPolicy {
     private var restarts: [TimeInterval] = []
     private(set) var attempt = 0
 
-    mutating func observe(_ runtime: BinDriveTailscaleRuntime?, now: TimeInterval) -> String? {
+    mutating func observe(_ runtime: BinDriveTunnelRuntime?, now: TimeInterval) -> String? {
         guard let runtime, runtime.isCurrent else {
             healthySince = nil
             return failure("连接状态持续未更新", now: now, duration: 30)

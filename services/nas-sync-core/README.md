@@ -1,15 +1,26 @@
-# NAS sync service — write-disabled deployment
+# NAS object sync service
 
-The service is installed on the current NAS with paired mutual TLS, a stable
-service identity, process supervision and a DSM boot hook. **Business writes
-remain disabled.** The Mac's production callbacks and scheduler have not been
-transferred to the unified kernel. Do not enable writes merely because health
-or transport checks pass.
+The object protocol binds a client and a stable object ID to a revision.
+Conditional create, replace, move, recoverable delete and change feed handling
+live in the Linux implementation. For an interrupted operation, query its
+original operation ID. A prepared mutation can resume with the same request
+and digest. A missing receipt, conflicting revision or unknown descendant
+does not authorize a new delete. A content digest alone is not a write permit.
 
-The current protocol supports file/directory create, operation status and
-equivalence checks. Conditional edits, moves, recoverable deletes and a change
-feed are still required. Existing File Provider IDs and private captures must
-survive migration; same paths or hashes do not grant ownership.
+The catalog serializes decisions. A separate operation lock stays held while
+the catalog admits unrelated work during file verification. Directory scans
+use a persisted subtree reservation. A failed lock re-entry returns a retryable
+error without a commit. Protection copies are operation-specific and checked
+before reuse. An external edit still blocks publication.
+
+Run `go test ./...` on Linux for the full server suite. macOS excludes Linux
+filesystem tests. Cross-client fixture tests require an explicit fixture.
+These sources do not include machine credentials or a deployment profile.
+Do not infer the enabled write policy of any server from this README.
+
+## Earlier transport and baseline protocol notes
+
+The notes below describe compatibility paths and earlier rollout constraints.
 
 A first-time baseline import for a local cloud placeholder is now refused:
 there are no local bytes with which to verify the NAS file. A placeholder may

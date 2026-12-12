@@ -13,7 +13,18 @@ actor SearchService {
         case let .name(term):
             async let local = metadataSearch(term: term, contents: false)
             async let remote = remoteNameSearch(term: term)
-            return deduplicate(try await local + remote)
+            // Spotlight and the cached NAS catalog are independent sources.
+            let localResults = try? await local
+            try Task.checkCancellation()
+            do {
+                let remoteResults = try await remote
+                try Task.checkCancellation()
+                return deduplicate((localResults ?? []) + remoteResults)
+            } catch {
+                try Task.checkCancellation()
+                guard let localResults, !(error is CancellationError) else { throw error }
+                return localResults
+            }
         case let .contents(term):
             return try await metadataSearch(term: term, contents: true)
         case let .custom(providerID, term):

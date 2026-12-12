@@ -96,7 +96,7 @@ public struct TransferRecord: Sendable, Equatable, Identifiable {
     }
 
     public var isWaitingForRetry: Bool {
-        status == .failed && errorMessage?.hasPrefix(NASActivityMessage.waitingForRetry + " · ") == true
+        (status == .failed || status == .cancelled) && errorMessage?.hasPrefix(NASActivityMessage.waitingForRetry + " · ") == true
     }
 
     public init(

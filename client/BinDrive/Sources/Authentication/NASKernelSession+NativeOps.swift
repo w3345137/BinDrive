@@ -186,6 +186,31 @@ extension NASKernelSession {
         return .init(item: item, response: response)
     }
 
+    public enum PriorDirectoryCreation: Sendable { case unknown, published(RemoteDriveItem), deleted }
+
+    public static func priorDirectoryCreation(requestID: String, scopeID: String, catalog: MetadataStore) async throws -> PriorDirectoryCreation {
+        let ledger = try await openOwnedLedger(catalog: catalog, scopeID: scopeID)
+        return try await priorDirectoryCreation(requestID: requestID, ledger: ledger, catalog: catalog)
+    }
+
+    private static func priorDirectoryCreation(requestID: String, ledger: SyncKernelStore, catalog: MetadataStore, resumingOriginal: Bool = false) async throws -> PriorDirectoryCreation {
+        let id = try await NASKernelNativeAdapter.creationObjectID(scope: ledger.scopeID, domain: ledger.domainID, requestID: requestID)
+        let publishedID = try await catalog.creationReceipt(requestID: requestID)
+        guard publishedID == nil || publishedID == id else { throw KernelError.notReady }
+        guard let head = try await ledger.publishedDirectoryCreation(requestID: requestID, objectID: id, resumingOriginal: resumingOriginal) else {
+            guard publishedID == nil else { throw KernelError.notReady }
+            return .unknown
+        }
+        if head.deleted { return .deleted }
+        guard let item = try await catalog.item(id: id), item.isFolder, !item.isDeleted,
+              item.eTag == head.revision else { throw KernelError.notReady }
+        return .published(item)
+    }
+
+    public func priorFinderDirectoryCreation(requestID: String) async throws -> PriorDirectoryCreation {
+        try await Self.priorDirectoryCreation(requestID: requestID, ledger: ledger, catalog: catalog, resumingOriginal: true)
+    }
+
     public func createCallbackDirectory(requestID: String, parentID: String, name: String, root: URL) async throws -> RemoteDriveItem {
         try await NASKernelNativeAdapter.preflightCreationRequest(requestID: requestID, parentID: parentID, name: name, ledger: ledger, catalog: catalog)
         return try await createCallback(requestID: requestID, parentID: parentID, name: name, isFolder: true, payload: nil, root: root).0
@@ -546,18 +571,15 @@ extension NASKernelSession {
         }
         guard let contents else { return nil }
         return try await NASKernelNativeAdapter.protectCallback(contents: contents, requestID: nativeID,
-            root: root, storage: captures, ledger: ledger, permit: permit)
+            root: root, storage: captures, ledger: ledger, permit: permit, reuseUnbound: true)
     }
 
     /// Existing parents enter the same ledger on demand before a child create.
     func matchesNamespaceBase(nativeID: String, token: String) async throws -> Bool {
         guard let namespace, let entry = try await namespace.entry(nativeID: nativeID),
-              let baseline = try await ledger.importedBaseline(objectID: nativeID),
-              let proof = baseline.observation.namespaceBase,
+              let proof = try await ledger.initialNamespaceProof(nativeID: nativeID),
               proof.epoch == namespace.epoch, proof.sourceSHA256 == namespace.sourceSHA256,
-              proof.versionHint == entry.versionHint,
-              let version = try await ledger.objectVersion(nativeID), version.operationID == nil,
-              version.record == baseline.receipt.object else { return false }
+              proof.versionHint == entry.versionHint else { return false }
         let data = entry.kind == "directory" ? Data(SHA256.hash(data: Data(entry.versionHint.utf8))) : Data(entry.versionHint.utf8)
         return token == data.base64EncodedString()
     }

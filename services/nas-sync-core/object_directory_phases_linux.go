@@ -47,7 +47,7 @@ func (c *ObjectCatalog) resumeDirectoryScan(ctx context.Context, intent objectWo
 	var work objectWork
 	err := yield(func() error {
 		var err error
-		work, err = c.prepareWorkWithStage(ctx, intent.Request, nil, nil)
+		work, err = c.prepareWorkWithStage(ctx, intent.Request, nil, nil, nil)
 		return err
 	})
 	if err != nil {

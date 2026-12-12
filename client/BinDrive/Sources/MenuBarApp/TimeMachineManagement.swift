@@ -1,4 +1,5 @@
 import AppKit
+import BinDriveCore
 import Foundation
 import Observation
 
@@ -251,32 +252,35 @@ enum TimeMachineDisplay {
     }
 }
 
-private struct TimeMachineCommandResult: Sendable {
+struct TimeMachineCommandResult: Sendable {
     let status: Int32
     let output: String
 }
 
-private enum TimeMachineCommand {
-    static func run(_ arguments: [String]) async -> TimeMachineCommandResult {
-        await Task.detached(priority: .utility) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/tmutil")
-            process.arguments = arguments
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-            do {
-                try process.run()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
-                return TimeMachineCommandResult(
-                    status: process.terminationStatus,
-                    output: String(decoding: data, as: UTF8.self)
-                )
-            } catch {
-                return TimeMachineCommandResult(status: -1, output: error.localizedDescription)
+enum TimeMachineCommand {
+    static func run(_ arguments: [String], executable: String = "/usr/bin/tmutil",
+                    timeout: Double = 30) async -> TimeMachineCommandResult {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        do {
+            try Task.checkCancellation()
+            try process.run()
+            return try await BoundedValueCallback<TimeMachineCommandResult>.wait(seconds: timeout) { done in
+                DispatchQueue.global(qos: .utility).async {
+                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                    process.waitUntilExit()
+                    done(.init(status: process.terminationStatus, output: String(decoding: data, as: UTF8.self)), nil)
+                }
             }
-        }.value
+        } catch {
+            if process.isRunning { process.terminate() }
+            let message = (error as? URLError)?.code == .timedOut ? "时间机器命令超时" : error.localizedDescription
+            return .init(status: -1, output: message)
+        }
     }
 }
 

@@ -200,8 +200,9 @@ final class MaterializedSetReader: NSObject, NSFileProviderEnumerationObserver, 
 struct PendingUploadConfirmationState: Sendable {
     let isUploaded: Bool?
     let isUploading: Bool?
-    var isKnownUploading: Bool { isUploading == true || isUploaded == false }
-    var needsConfirmation: Bool { isKnownUploading || isUploaded == nil }
+    var isDownloading: Bool? = nil
+    var isKnownUploading: Bool { isUploading == true || (isUploaded == false && isDownloading != true) }
+    var needsConfirmation: Bool { isKnownUploading || isUploaded != true }
 }
 
 struct PendingSetSnapshot: Sendable {
@@ -315,14 +316,14 @@ final class PendingSetReader: NSObject, NSFileProviderEnumerationObserver, NSFil
                     ])
                 }
                 uploadStates[item.itemIdentifier.rawValue] = PendingUploadConfirmationState(
-                    isUploaded: item.isUploaded, isUploading: item.isUploading)
+                    isUploaded: item.isUploaded, isUploading: item.isUploading, isDownloading: item.isDownloading)
                 if let value = item.uploadingError ?? nil {
                     let error = value as NSError
                     if error.domain == NSFileProviderErrorDomain,
                        error.code == NSFileProviderError.versionNoLongerAvailable.rawValue {
                         versionErrors.insert(item.itemIdentifier.rawValue)
                     }
-                    uploadErrors[item.itemIdentifier.rawValue] = "\(error.domain) (\(error.code))：\(error.localizedDescription.prefix(500))"
+                    uploadErrors[id] = "\(item.filename) · \(error.domain) (\(error.code))：\(error.localizedDescription.prefix(500))"
                 }
             }
         }
@@ -388,7 +389,11 @@ final class PendingSetReader: NSObject, NSFileProviderEnumerationObserver, NSFil
     private var anchor: NSFileProviderSyncAnchor?
     private var snapshot: PendingSetSnapshot?
     private var wasCapped = false
-    init(factory: @escaping () -> NSFileProviderPendingSetEnumerator) { self.factory = factory }
+    private let minimumDeltaCount: Int
+    init(minimumDeltaCount: Int = 32, factory: @escaping () -> NSFileProviderPendingSetEnumerator) {
+        self.minimumDeltaCount = max(1, minimumDeltaCount)
+        self.factory = factory
+    }
 
     func read(timeoutSeconds: Double = 20) async throws -> PendingSetReader {
         let incremental = !wasCapped && anchor != nil && snapshot != nil
@@ -411,7 +416,10 @@ final class PendingSetReader: NSObject, NSFileProviderEnumerationObserver, NSFil
         }
         try Task.checkCancellation()
         wasCapped = reader.isMaximumSizeReached
-        anchor = reader.nextAnchor; snapshot = reader.snapshot
+        snapshot = reader.snapshot
+        // Small pending sets frequently vanish and reappear entirely between
+        // samples. A fresh bounded listing avoids reusing an obsolete anchor.
+        anchor = !wasCapped && reader.snapshot.identifiers.count >= minimumDeltaCount ? reader.nextAnchor : nil
         NSLog("BinDrive pending enumeration %@: %ld items, capped=%d", usedFull ? "full" : "delta", reader.snapshot.identifiers.count, reader.isMaximumSizeReached)
         return reader
     }

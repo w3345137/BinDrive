@@ -317,4 +317,135 @@ final class NASKernelNativeAdapterTests: XCTestCase {
         let lease = try await reopened.claim(owner: "test"); XCTAssertNil(lease)
         XCTAssertEqual(body.origin, .nativeCallback)
     }
+
+    func testProtectCallbackReusesVerifiedUnboundCaptureOnModificationRetry() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: base) }
+        let root = base.appendingPathComponent("visible-root"), storage = base.appendingPathComponent("captures")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let contents = base.appendingPathComponent("system-body")
+        try Data("retry-body-v1".utf8).write(to: contents)
+        let fence = SyncWriterFence(directory: base)
+        let drained = try fence.transition(from: fence.state(), to: .quiescing)
+        _ = try fence.transition(from: drained, to: .kernel)
+        let permit = try fence.acquire(.kernel)
+        let ledger = try SyncKernelStore(url: base.appendingPathComponent("kernel.sqlite"), scopeID: "scope", domainID: "domain", create: true)
+
+        let first = try await NASKernelNativeAdapter.protectCallback(contents: contents, requestID: "item-1",
+            root: root, storage: storage, ledger: ledger, permit: permit, reuseUnbound: true)
+        let second = try await NASKernelNativeAdapter.protectCallback(contents: contents, requestID: "item-1",
+            root: root, storage: storage, ledger: ledger, permit: permit, reuseUnbound: true)
+        XCTAssertEqual(first, second)
+        let bodyFilesAfterRetry = try FileManager.default.contentsOfDirectory(atPath: storage.path).filter { $0.hasSuffix(".body") }
+        XCTAssertEqual(bodyFilesAfterRetry.count, 1)
+
+        // Tampering with the retained file prevents reuse and creates a fresh verified copy.
+        let capturedURL = storage.appendingPathComponent(first.captureID)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: capturedURL.path)
+        try Data("corrupted-000".utf8).write(to: capturedURL)
+        let third = try await NASKernelNativeAdapter.protectCallback(contents: contents, requestID: "item-1",
+            root: root, storage: storage, ledger: ledger, permit: permit, reuseUnbound: true)
+        XCTAssertNotEqual(third.id, first.id)
+        XCTAssertEqual(try Data(contentsOf: storage.appendingPathComponent(third.captureID)), Data("retry-body-v1".utf8))
+
+        // Distinct bytes always create a new durable capture.
+        try Data("retry-body-v2-changed".utf8).write(to: contents)
+        let fourth = try await NASKernelNativeAdapter.protectCallback(contents: contents, requestID: "item-1",
+            root: root, storage: storage, ledger: ledger, permit: permit, reuseUnbound: true)
+        XCTAssertNotEqual(fourth.id, third.id)
+        XCTAssertEqual(try Data(contentsOf: storage.appendingPathComponent(fourth.captureID)), Data("retry-body-v2-changed".utf8))
+    }
+
+    func testModificationReadyTreatsMetadataResponseAsNativeResponse() {
+        let item = RemoteDriveItem(id: "nas-kernel-file", parentID: "root", name: "deck.pptx", relativePath: "deck.pptx",
+            isFolder: false, isRoot: false, isDeleted: false, size: 12, modifiedAt: Date(), eTag: "rev-2", cTag: "sha-1",
+            quickXorHash: nil, availabilityPolicy: .keepDownloaded, contentFingerprint: "md5-1")
+        let owner = KernelCatalogOwner(scopeID: "scope", domainID: "domain", ledgerID: "ledger")
+        let metadata = KernelCatalogObject(owner: owner, sequence: 1, operationID: "op-mtime",
+            generation: "g1", remoteID: "remote-1", sha256: String(repeating: "a", count: 64), item: item)
+
+        let metadataOnly = NASKernelModificationReady(item: item, contentResponse: nil, metadataResponse: metadata)
+        XCTAssertFalse(metadataOnly.hasContentResponse)
+        XCTAssertTrue(metadataOnly.hasNativeResponse)
+
+        let plain = NASKernelModificationReady(item: item, contentResponse: nil, metadataResponse: nil)
+        XCTAssertFalse(plain.hasContentResponse)
+        XCTAssertFalse(plain.hasNativeResponse)
+    }
+
+    func testKernelLaneSupervisorBacksOffWhenIdleAndWakesImmediately() async throws {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.withLock { value += 1 } }
+            func get() -> Int { lock.withLock { value } }
+        }
+        let supervisor = KernelLaneSupervisor()
+        let runs = Counter()
+        await supervisor.startAdaptive(
+            labeledLanes: [(label: "idle", idleMaxInterval: .milliseconds(400), run: {
+                runs.increment()
+                return false
+            })],
+            interval: .milliseconds(30),
+            failed: { _ in },
+            recovered: { _ in },
+            health: { _ in }
+        )
+        try await Task.sleep(for: .milliseconds(280))
+        let beforeWake = runs.get()
+        // With 30ms -> 60ms -> 120ms -> 240ms backoff, 280ms should execute <= 5 times (vs ~9 without backoff).
+        XCTAssertGreaterThanOrEqual(beforeWake, 2)
+        XCTAssertLessThanOrEqual(beforeWake, 5)
+        await supervisor.wakeAll()
+        try await Task.sleep(for: .milliseconds(40))
+        let afterWake = runs.get()
+        XCTAssertGreaterThan(afterWake, beforeWake)
+        await supervisor.stop()
+    }
+
+    func testReclaimCommittedCapturesDoesNotLetYoungFilesStarveAgedOnes() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: base) }
+        let captures = base.appendingPathComponent("Captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let fence = SyncWriterFence(directory: base)
+        _ = try fence.transition(from: fence.transition(from: fence.state(), to: .quiescing), to: .kernel)
+        let permit = try fence.acquire(.kernel)
+        let ledger = try SyncKernelStore(url: base.appendingPathComponent("kernel.sqlite"), scopeID: "scope", domainID: "domain", create: true)
+        let sha = String(repeating: "b", count: 64)
+        let now = Date()
+
+        func writeBody(_ name: String, ageSeconds: TimeInterval) throws {
+            let url = captures.appendingPathComponent(name)
+            try Data("body-\(name)".utf8).write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o400, .modificationDate: now.addingTimeInterval(-ageSeconds)], ofItemAtPath: url.path)
+        }
+
+        // Write 5 young captures and 1 aged committed capture, with scanLimit = 2.
+        for i in 0..<5 { try writeBody("young-\(i).body", ageSeconds: 60) }
+        try writeBody("aged-target.body", ageSeconds: 10 * 86_400)
+        try await ledger.registerConfirmedParent(objectID: "root", revision: "root-r1")
+        let op = KernelOperation(id: "op-aged-fair", objectID: "obj-aged-fair", generation: "g1",
+            action: .uploadNew, parentID: "root", name: "a.txt", contentSHA256: sha, captureID: "aged-target.body")
+        try await ledger.enqueue(op, requestAlias: "alias-aged-fair")
+        let claimed = try await ledger.claim(owner: "owner", operationID: "op-aged-fair")
+        let lease = try XCTUnwrap(claimed)
+        try await ledger.markSent(lease)
+        let digest = try await ledger.requestDigest(lease.operation)
+        try await ledger.confirmRemote(lease, evidence: .init(operationID: "op-aged-fair", requestDigest: digest,
+            remoteID: "remote-fair", revision: sha, contentSHA256: sha))
+        let pending = try await ledger.pendingProjections()
+        let row = try XCTUnwrap(pending.first(where: { $0.operation.id == "op-aged-fair" }))
+        try await ledger.acknowledgeProjection(sequence: row.sequence, operationID: "op-aged-fair")
+
+        let result = try await NASKernelNativeAdapter.reclaimCommittedCaptures(
+            storage: captures, ledger: ledger, permit: permit, minimumAge: 7 * 86_400, limit: 10, scanLimit: 2, dryRun: false, now: now
+        )
+        XCTAssertEqual(result.report.reclaimed, 1)
+        XCTAssertEqual(result.report.skippedTooYoung, 5)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: captures.appendingPathComponent("aged-target.body").path))
+    }
 }

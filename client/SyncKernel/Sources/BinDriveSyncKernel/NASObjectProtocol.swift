@@ -357,8 +357,73 @@ public enum NASObjectTreeDigest {
 }
 
 enum NASObjectWire {
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
     static func token(_ value: String) -> Bool { KernelEncoding.validToken(value) && value.utf8.count <= 256 && !value.contains("\n") && !value.contains("\r") }
     static func remoteID(scope: String, client: String, nativeID: String) -> String { "object-" + KernelEncoding.hash(Data((scope + "\0" + client + "\0" + nativeID).utf8)) }
+
+    /// Single-pass Go-compatible JSON string encoding matching
+    /// `JSONEncoder(.withoutEscapingSlashes)` plus HTML/line-separator escapes
+    /// without allocating a `JSONEncoder` or running `NSString` replacements.
+    static func value(_ string: String) throws -> Data {
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(string.utf8.count + 2)
+        bytes.append(0x22) // "
+        let utf8 = string.utf8
+        var index = utf8.startIndex
+        while index < utf8.endIndex {
+            let b = utf8[index]
+            if b < 0x80 {
+                switch b {
+                case 0x22: bytes.append(0x5C); bytes.append(0x22) // \"
+                case 0x5C: bytes.append(0x5C); bytes.append(0x5C) // \\
+                case 0x08: bytes.append(0x5C); bytes.append(0x62) // \b
+                case 0x09: bytes.append(0x5C); bytes.append(0x74) // \t
+                case 0x0A: bytes.append(0x5C); bytes.append(0x6E) // \n
+                case 0x0C: bytes.append(0x5C); bytes.append(0x66) // \f
+                case 0x0D: bytes.append(0x5C); bytes.append(0x72) // \r
+                case 0x3C: bytes.append(contentsOf: [0x5C, 0x75, 0x30, 0x30, 0x33, 0x63]) // \u003c
+                case 0x3E: bytes.append(contentsOf: [0x5C, 0x75, 0x30, 0x30, 0x33, 0x65]) // \u003e
+                case 0x26: bytes.append(contentsOf: [0x5C, 0x75, 0x30, 0x30, 0x32, 0x36]) // \u0026
+                case 0x00..<0x20:
+                    bytes.append(contentsOf: [0x5C, 0x75, 0x30, 0x30, hexDigits[Int(b >> 4)], hexDigits[Int(b & 0x0F)]])
+                default:
+                    bytes.append(b)
+                }
+                index = utf8.index(after: index)
+            } else if b == 0xE2 {
+                // U+2028 = E2 80 A8, U+2029 = E2 80 A9
+                let i1 = utf8.index(after: index)
+                if i1 < utf8.endIndex, utf8[i1] == 0x80 {
+                    let i2 = utf8.index(after: i1)
+                    if i2 < utf8.endIndex {
+                        let b2 = utf8[i2]
+                        if b2 == 0xA8 {
+                            bytes.append(contentsOf: [0x5C, 0x75, 0x32, 0x30, 0x32, 0x38]) // \u2028
+                            index = utf8.index(after: i2)
+                            continue
+                        } else if b2 == 0xA9 {
+                            bytes.append(contentsOf: [0x5C, 0x75, 0x32, 0x30, 0x32, 0x39]) // \u2029
+                            index = utf8.index(after: i2)
+                            continue
+                        }
+                    }
+                }
+                bytes.append(b)
+                index = i1
+            } else {
+                bytes.append(b)
+                index = utf8.index(after: index)
+            }
+        }
+        bytes.append(0x22) // "
+        return Data(bytes)
+    }
+
+    static func value(_ number: Int64) throws -> Data { Data(String(number).utf8) }
+    static func value(_ number: UInt64) throws -> Data { Data(String(number).utf8) }
+    static func value(_ number: Int) throws -> Data { Data(String(number).utf8) }
+    static func value(_ flag: Bool) throws -> Data { flag ? Data("true".utf8) : Data("false".utf8) }
+
     static func value<T: Encodable>(_ value: T) throws -> Data {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.withoutEscapingSlashes]
         let string = String(decoding: try encoder.encode(value), as: UTF8.self)
@@ -367,9 +432,18 @@ enum NASObjectWire {
         return Data(string.utf8)
     }
     static func join(_ fields: [(String, Data)]) throws -> Data {
-        var result = Data("{".utf8)
-        for (index, field) in fields.enumerated() { if index != 0 { result.append(Data(",".utf8)) }; result.append(try value(field.0)); result.append(Data(":".utf8)); result.append(field.1) }
-        result.append(Data("}".utf8)); return result
+        var total = 2
+        for (key, val) in fields { total += key.utf8.count + val.count + 4 }
+        var result = Data(capacity: total)
+        result.append(0x7B) // {
+        for (index, field) in fields.enumerated() {
+            if index != 0 { result.append(0x2C) } // ,
+            result.append(try value(field.0))
+            result.append(0x3A) // :
+            result.append(field.1)
+        }
+        result.append(0x7D) // }
+        return result
     }
 }
 

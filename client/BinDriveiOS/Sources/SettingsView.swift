@@ -25,7 +25,7 @@ struct SettingsView: View {
                 Section("连接") {
                     LabeledContent("NAS 地址", value: model.settings.peer)
                     LabeledContent("共享目录", value: model.settings.root)
-                    LabeledContent("账号", value: model.settings.account)
+                    LabeledContent(model.managedMode ? "设备" : "账号", value: model.settings.account)
                     LabeledContent("组网", value: model.network)
                     LabeledContent("NAS", value: model.connectionStatus)
                     Button {
@@ -34,30 +34,34 @@ struct SettingsView: View {
                         if model.busy || model.reconnecting { ProgressView() } else { Label("重新连接", systemImage: "arrow.clockwise") }
                     }
                     .disabled(model.busy || model.reconnecting || model.downloading != nil)
-                    DisclosureGroup("重新认证") {
-                        SecureField("新密码（留空使用已保存密码）", text: $password)
-                        SecureField("一次性验证码（如已开启）", text: $otp).keyboardType(.numberPad)
-                        Button("验证并连接") {
-                            Task {
-                                await model.connect(password: password.isEmpty ? CredentialStore.read(model.settings.credentialKey) : password, otp: otp)
-                                password = ""; otp = ""
-                            }
-                        }.disabled(model.busy || model.reconnecting || model.downloading != nil)
-                        if let url = model.authURL { Link("完成 Tailscale 授权", destination: url) }
+                    if !model.managedMode {
+                        DisclosureGroup("重新认证") {
+                            SecureField("新密码（留空使用已保存密码）", text: $password)
+                            SecureField("一次性验证码（如已开启）", text: $otp).keyboardType(.numberPad)
+                            Button("验证并连接") {
+                                Task {
+                                    await model.connect(password: password.isEmpty ? CredentialStore.read(model.settings.credentialKey) : password, otp: otp)
+                                    password = ""; otp = ""
+                                }
+                            }.disabled(model.busy || model.reconnecting || model.downloading != nil)
+                            if let url = model.authURL { Link("完成 Tailscale 授权", destination: url) }
+                        }
                     }
                 }
                 Section("存储") {
-                    LabeledContent("已下载", value: "\(model.offline.count) 个文件")
+                    LabeledContent("已下载", value: "\(model.visibleOffline.count) 个文件")
                     LabeledContent("占用空间", value: ByteCountFormatter.string(
                         fromByteCount: model.offline.reduce(0) { $0 + $1.size }, countStyle: .file))
                 }
-                Section {
-                    Button("断开并重新配置", role: .destructive) { confirmReset = true }
-                        .disabled(model.busy || model.downloading != nil)
-                        .confirmationDialog("断开后需要重新扫描 Mac 配对码，或手动输入 NAS 设置", isPresented: $confirmReset, titleVisibility: .visible) {
-                            Button("断开连接", role: .destructive) { model.disconnect() }
-                            Button("取消", role: .cancel) {}
-                        }
+                if !model.managedMode {
+                    Section {
+                        Button("断开并重新配置", role: .destructive) { confirmReset = true }
+                            .disabled(model.busy || model.downloading != nil)
+                            .confirmationDialog("断开后需要重新扫描 Mac 配对码，或手动输入 NAS 设置", isPresented: $confirmReset, titleVisibility: .visible) {
+                                Button("断开连接", role: .destructive) { model.disconnect() }
+                                Button("取消", role: .cancel) {}
+                            }
+                    }
                 }
                 Section("连接诊断") {
                     Button("生成连接诊断") { Task { await model.exportDiagnostics() } }

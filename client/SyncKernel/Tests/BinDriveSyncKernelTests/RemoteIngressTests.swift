@@ -697,6 +697,8 @@ final class RemoteIngressTests: XCTestCase, @unchecked Sendable {
         try await store.prepareBaselineImport(.init(observation: local, request: request))
         try await store.importBaseline(baseline)
         try await store.receiveRemoteChanges(.init(after: 0, next: 3, events: [covered, different, moved]), clientID: "mac", limit: 3)
+        let pruned = try await store.pruneSettledBaselines()
+        XCTAssertEqual(pruned.importedPruned, 1)
         let didResolve = try await store.resolveRemoteCoveredByBaseline(covered)
         XCTAssertTrue(didResolve)
         let reopened = try SyncKernelStore(url: url, scopeID: "scope", domainID: "domain")
@@ -824,5 +826,50 @@ final class RemoteIngressTests: XCTestCase, @unchecked Sendable {
         let pending = try await store.pendingRemoteChanges(clientID: "mac"); XCTAssertEqual(pending, [event])
         let current = try await store.objectVersion("file"); XCTAssertEqual(current?.record, file.receipt.object)
         let publications = try await store.pendingProjections(); XCTAssertTrue(publications.isEmpty)
+    }
+}
+
+extension RemoteIngressTests {
+    func testDispatchRotatesPastStalledRenamesWithoutChangingAuditOrder() async throws {
+        let (store, url) = try store()
+        let root = try await baseline(store, id: "root", path: "", parent: nil)
+        for i in 1...17 {
+            let id = "file-\(i)", name = "new-\(i)"
+            _ = try await baseline(store, id: id, path: id, parent: root, file: true)
+            let raw = try await store.objectVersion(id)
+            let original = try XCTUnwrap(raw)
+            let token = original.record.observation.sha256
+            let key = try KernelNativeChange.requestKey(nativeID: id, baseToken: token, action: "modify", parentID: "root", name: name, sha256: nil)
+            let change = KernelNativeChange(id: "rename-\(i)", key: key, baseToken: token, action: "modify", generation: "g\(i)", rootIdentity: "root-identity", original: original, parentID: "root", name: name, relativePath: name, payloadID: nil)
+            try await store.prepareNativeChange(change)
+        }
+        var seen = Set<String>()
+        for i in 1...10 {
+            let page = try await store.pendingNativeChanges(dispatchAt: Date().addingTimeInterval(Double(i)*60))
+            seen.formUnion(page.map(\.id))
+        }
+        let audit = try await store.pendingNativeChanges()
+        XCTAssertEqual(audit.first?.id, "rename-1")
+        XCTAssertEqual(seen.count, 17)
+
+        // Even restarting before a second page must not block a ready sibling.
+        let now = Date(timeIntervalSince1970: 100)
+        for change in audit.prefix(16) {
+            let original = change.original
+            let operation = KernelOperation(id: change.moveID, objectID: original.record.native_id,
+                generation: change.generation, action: .moveRemote, parentID: "root", name: change.name,
+                expectedRemoteRevision: original.record.revision)
+            _ = try await store.admitObjectMutation(operation, clientID: "mac", requestAlias: change.key,
+                context: .init(relativePath: change.name, byteCount: 6, md5: original.record.observation.md5),
+                expectedCurrentOperationID: original.operationID)
+            try await store.deferRetry(operationID: operation.id, now: now)
+        }
+        let reopened = try SyncKernelStore(url: url, scopeID: "scope", domainID: "domain")
+        let ready = try await reopened.pendingNativeChanges(dispatchAt: now)
+        XCTAssertEqual(ready.map(\.id), ["rename-17"])
+        let preserved = try await reopened.pendingNativeChanges(limit: 32)
+        XCTAssertEqual(preserved.count, 17)
+        let due = try await reopened.pendingNativeChanges(limit: 32, dispatchAt: now.addingTimeInterval(10))
+        XCTAssertEqual(due, preserved)
     }
 }

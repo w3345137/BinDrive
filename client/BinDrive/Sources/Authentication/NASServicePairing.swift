@@ -9,7 +9,7 @@ public struct NASServicePairingProfile: Codable, Equatable, Sendable {
     public let port: Int
     public let serverCertificate: Data
     public let clientCertificateSHA256, expiresAt: String
-    /// Missing on older profiles means the original Tailscale-only route.
+    /// Missing on older profiles means the original self-hosted tsnet tunnel route.
     public let transport: String?
     /// New confined services bind the client to an explicitly paired state epoch.
     public let stateEpoch: String?
@@ -68,7 +68,7 @@ public struct NASServicePairingMaterial: Codable, Equatable, Sendable {
         return identity
     }
 
-    public func client(runtime: BinDriveTailscaleRuntime, expectedScope: String) throws -> NASServiceClient {
+    public func client(runtime: BinDriveTunnelRuntime, expectedScope: String) throws -> NASServiceClient {
         guard (profile.transport ?? "tsnet") == "tsnet" else { throw NASServiceError.invalidConfiguration }
         let identity = try identity(expectedScope: expectedScope)
         guard let anchor = SecCertificateCreateWithData(nil, profile.serverCertificate as CFData) else {
@@ -81,7 +81,7 @@ public struct NASServicePairingMaterial: Codable, Equatable, Sendable {
 
     /// The route is explicit in the pairing; never silently fall back to a
     /// different address or drop the pinned mutual TLS identity.
-    public func routedClient(runtime: BinDriveTailscaleRuntime?, expectedScope: String) throws -> NASServiceClient {
+    public func routedClient(runtime: BinDriveTunnelRuntime?, expectedScope: String) throws -> NASServiceClient {
         try profile.validate(expectedScope: expectedScope)
         if (profile.transport ?? "tsnet") == "tsnet" {
             guard let runtime else { throw NASServiceError.retry }
@@ -158,7 +158,7 @@ actor NASServiceConnectionPool {
         let client: NASServiceClient
     }
     private var entries: [String:Entry] = [:]
-    func client(material: NASServicePairingMaterial, runtime: BinDriveTailscaleRuntime?, expectedScope: String) throws -> NASServiceClient {
+    func client(material: NASServicePairingMaterial, runtime: BinDriveTunnelRuntime?, expectedScope: String) throws -> NASServiceClient {
         try material.profile.validate(expectedScope: expectedScope)
         let endpoint: URL
         if material.profile.transport == "lan" {

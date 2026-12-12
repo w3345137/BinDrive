@@ -394,6 +394,8 @@ final class BaselineImportTests: XCTestCase, @unchecked Sendable {
         XCTAssertNotNil(inflightStillThere)
         let settledGone = try await store.importedBaseline(objectID: "settled-file")
         XCTAssertNil(settledGone)
+        let retainedProof = try await store.initialNamespaceProof(nativeID: "settled-file")
+        XCTAssertEqual(retainedProof, settledIntent.observation.namespaceBase)
         // Canonical object_versions remains intact and blocks re-importing settled-file.
         let version = try await store.objectVersion("settled-file")
         XCTAssertNotNil(version)

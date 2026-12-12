@@ -272,22 +272,76 @@ actor RebuildOrphanDocumentIndex {
 
 /// Each lane has at most one active pass. A slow system or network callback in
 /// one lane must not prevent independent ledger work from making progress.
+final class KernelLaneWakeSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending = false
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    func signal() {
+        let continuation: CheckedContinuation<Void, Never>? = lock.withLock {
+            if let waiter {
+                self.waiter = nil
+                return waiter
+            }
+            pending = true
+            return nil
+        }
+        continuation?.resume()
+    }
+
+    func sleep(for duration: Duration) async throws {
+        try Task.checkCancellation()
+        let alreadyPending = lock.withLock { () -> Bool in
+            if pending { pending = false; return true }
+            return false
+        }
+        if alreadyPending { return }
+        let timeoutTask = Task {
+            do {
+                try await Task.sleep(for: duration)
+                self.signal()
+            } catch {}
+        }
+        defer { timeoutTask.cancel() }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let shouldResumeNow = lock.withLock { () -> Bool in
+                    if pending {
+                        pending = false
+                        return true
+                    }
+                    self.waiter = continuation
+                    return false
+                }
+                if shouldResumeNow {
+                    continuation.resume()
+                }
+            }
+        } onCancel: {
+            self.signal()
+        }
+        try Task.checkCancellation()
+    }
+}
+
 private enum KernelLaneStop: Error { case ownerReleased }
 actor KernelLaneSupervisor {
-    var workers: (id: UUID, tasks: [Task<Void, Never>])?
+    var workers: (id: UUID, tasks: [Task<Void, Never>], wakes: [KernelLaneWakeSignal])?
     static let log = Logger(subsystem: "com.workbuddy.bindrive", category: "KernelLane")
 
     func start(lanes: [@Sendable () async throws -> Void], interval: Duration = .seconds(3),
                failed: @escaping @Sendable (Error) -> Void) {
-        start(labeledLanes: lanes.map { (label: "", run: $0) }, interval: interval, failed: failed,
-              recovered: { _ in }, health: { _ in })
+        startAdaptive(
+            labeledLanes: lanes.map { lane in (label: "", idleMaxInterval: interval, run: { try await lane(); return true }) },
+            interval: interval, failed: failed, recovered: { _ in }, health: { _ in }
+        )
     }
 
     /// A lane failure is reported with the lane that produced it. Without the
     /// label the caller can only see "a kernel worker failed", which is not
     /// enough to tell a projection conflict from an unreachable transport.
     ///
-    /// `health` carries the set of lanes that are currently failing, so the
+    /// `health` carries the current reasons by failing lane, so the
     /// caller can clear a transient failure once the lane makes progress
     /// again. Without it one early failure pinned the caller's error state for
     /// the rest of the session even though every later cycle succeeded.
@@ -295,14 +349,32 @@ actor KernelLaneSupervisor {
                interval: Duration = .seconds(3),
                failed: @escaping @Sendable (Error) -> Void,
                recovered: @escaping @Sendable (String) -> Void,
-               health: @escaping @Sendable (Set<String>) -> Void) {
+               health: @escaping @Sendable ([String: String]) -> Void) {
+        startAdaptive(
+            labeledLanes: labeledLanes.map { lane in (label: lane.label, idleMaxInterval: interval, run: { try await lane.run(); return true }) },
+            interval: interval, failed: failed, recovered: recovered, health: health
+        )
+    }
+
+    /// Runs each lane independently and backs off smoothly when a lane reports
+    /// `didWork == false`, while waking immediately on `wakeAll()`.
+    func startAdaptive(labeledLanes: [(label: String, idleMaxInterval: Duration, run: @Sendable () async throws -> Bool)],
+                       interval: Duration = .seconds(3),
+                       failed: @escaping @Sendable (Error) -> Void,
+                       recovered: @escaping @Sendable (String) -> Void,
+                       health: @escaping @Sendable ([String: String]) -> Void) {
         guard workers == nil else { return }
+        var wakes: [KernelLaneWakeSignal] = []
         let tasks = labeledLanes.map { lane in
-            Task { [weak self] in
+            let wake = KernelLaneWakeSignal()
+            wakes.append(wake)
+            return Task { [weak self] in
                 var consecutiveFailures = 0
+                var currentInterval = interval
                 while !Task.isCancelled {
+                    var didWork = false
                     do {
-                        try await lane.run()
+                        didWork = try await lane.run()
                         if consecutiveFailures > 0 {
                             consecutiveFailures = 0
                             Self.log.notice("lane=\(lane.label, privacy: .public) recovered")
@@ -322,35 +394,66 @@ actor KernelLaneSupervisor {
                                 Self.log.error("lane=\(lane.label, privacy: .public) consecutive=\(consecutiveFailures) domain=\(failure.domain, privacy: .public) code=\(failure.code) message=\(failure.localizedDescription, privacy: .public)")
                             }
                             failed(error)
-                            if let snapshot = await self?.noteFailed(lane.label) {
+                            if let snapshot = await self?.noteFailed(lane.label, error: error) {
                                 health(snapshot)
                             }
                         }
                     }
-                    do { try await Task.sleep(for: interval) } catch { return }
+                    if didWork {
+                        currentInterval = interval
+                    } else if consecutiveFailures > 0 {
+                        let next = currentInterval * 2
+                        currentInterval = min(next, max(lane.idleMaxInterval, .seconds(30)))
+                    } else {
+                        let next = currentInterval * 2
+                        currentInterval = min(next, lane.idleMaxInterval)
+                    }
+                    do { try await wake.sleep(for: currentInterval) } catch { return }
                 }
             }
         }
-        workers = (UUID(), tasks)
+        workers = (UUID(), tasks, wakes)
     }
 
-    var failing: Set<String> = []
-
-    /// The snapshot is returned only when the set changed, so callers publish
-    /// health on a real transition instead of on every retry.
-    func noteFailed(_ label: String) -> Set<String>? {
-        failing.insert(label).inserted ? failing : nil
+    func wakeAll() {
+        guard let group = workers else { return }
+        for wake in group.wakes { wake.signal() }
     }
 
-    func noteRecovered(_ label: String) -> Set<String>? {
-        failing.remove(label) != nil ? failing : nil
+    private var failing: [String: String] = [:]
+
+    // Preserve the reason per lane without passing raw URLs, paths or tokens
+    // to diagnostics. Repeated retries of the same error do not redraw the UI.
+    func noteFailed(_ label: String, error: Error) -> [String: String]? {
+        let reason: String
+        if let issue = error as? KernelError {
+            switch issue {
+            case .notReady: reason = "等待对象或依赖就绪"
+            case .busy: reason = "同步账本正忙"
+            case .inFlight: reason = "上一步操作尚未完成"
+            case .conflict: reason = "本地与远端版本冲突"
+            case .unverifiedReceipt: reason = "远端回执尚未确认"
+            case .wrongScope: reason = "同步空间不匹配"
+            default: reason = "同步内核 · \(issue)"
+            }
+        } else {
+            let failure = error as NSError
+            reason = failure.domain == NSURLErrorDomain
+                ? "网络连接异常（\(failure.code)）" : "\(failure.domain)（\(failure.code)）"
+        }
+        guard failing.updateValue(reason, forKey: label) != reason else { return nil }
+        return failing
+    }
+
+    func noteRecovered(_ label: String) -> [String: String]? {
+        failing.removeValue(forKey: label) != nil ? failing : nil
     }
 
     func stop() async {
         guard let group = workers else { return }
         for task in group.tasks { task.cancel() }
         for task in group.tasks { await task.value }
-        if workers?.id == group.id { workers = nil }
+        if workers?.id == group.id { workers = nil; failing.removeAll() }
     }
 }
 
@@ -379,6 +482,9 @@ public actor NASKernelSession {
     var projectionCursor: Int64 = 0
     var incomingCursor: Int64 = 0
     var observationCursor = ""
+    var nextRemoteObservationAt: TimeInterval = 0
+    let remoteObservationInterval: TimeInterval
+    var cachedServiceHealth: (value: NASServiceHealth, observedAt: TimeInterval)?
     var nextDiscoveryWitnessScan: TimeInterval = 0
     var nextDiscoveryPruneAt: TimeInterval = 0
     var nextBaselinePruneAt: TimeInterval = 0
@@ -387,11 +493,13 @@ public actor NASKernelSession {
     var nextKeptDirectoryCheck: TimeInterval = 0
     var keptDirectoryCursor = ""
     var nextCaptureReclaimAt: TimeInterval = 0
-    var captureReclaimSkippedNames = Set<String>()
+    var captureReclaimSkippedUntil: [String: TimeInterval] = [:]
     var discoveryRecoveryCursor: Int64 = 0
     var rebuildConflictCursor: Int64 = 0
     var rebuildConflictRetryAfter: [String: Date] = [:]
     var rebuildBaselineCursor = ""
+    var baselineConnectionRetryAt = Date.distantPast
+    var baselineConnectionDelay: TimeInterval = 0
     var rebuildBaselineRetryAfter: [String: Date] = [:]
     var rebuildBaselinePreparedCount = 0
     var rebuildBaselineDeferredCount = 0
@@ -417,20 +525,38 @@ public actor NASKernelSession {
         let scope, domain, epoch, rootIdentity, sourceNamespaceSHA256, sourceReconciliationSHA256: String
     }
 
-    public static func open(catalog: MetadataStore, scopeID: String, role: NASKernelSessionRole, root: URL? = nil) async throws -> NASKernelSession {
-        let permit = try SyncWriterFence.production().acquire(.kernel)
+    static func openOwnedLedger(catalog: MetadataStore, scopeID: String) async throws -> SyncKernelStore {
         guard let owner = try await catalog.kernelCatalogOwner(), owner.scopeID == scopeID,
               owner.domainID == BinDrivePaths.nasDomainIdentifier else { throw KernelCatalogError.wrongOwner }
-        guard let pairing = try NASServicePairingStore.load(scopeID: scopeID) else { throw NASServiceError.unauthorized }
-        let runtime: BinDriveTailscaleRuntime?
-        if pairing.profile.transport == "lan" { runtime = nil }
-        else { runtime = try requireStartupRuntime(BinDriveTailscaleRuntimeStore.load()) }
         let directory = try BinDrivePaths.localUploadDirectoryURL().appendingPathComponent("Kernel", isDirectory: true)
         let ledger = try SyncKernelStore(url: directory.appendingPathComponent("kernel.sqlite"), scopeID: scopeID, domainID: owner.domainID)
         guard await ledger.ledgerID == owner.ledgerID else { throw KernelCatalogError.wrongOwner }
+        return ledger
+    }
+
+    /// The engine decision and the lease cannot straddle an epoch change.
+    /// Losing the fence file must never silently reactivate a legacy writer.
+    public static func activeWriter(catalog: MetadataStore) async throws -> SyncWriterPermit {
+        let permit = try SyncWriterFence.production().acquireCurrent()
+        if permit.state.mode == .legacy, try await catalog.kernelCatalogOwner() != nil {
+            throw KernelCatalogError.wrongOwner
+        }
+        return permit
+    }
+
+    public static func open(catalog: MetadataStore, scopeID: String, role: NASKernelSessionRole, root: URL? = nil,
+                            writer: SyncWriterPermit? = nil) async throws -> NASKernelSession {
+        let permit = try writer ?? SyncWriterFence.production().acquire(.kernel)
+        guard permit.state.mode == .kernel else { throw SyncWriterFenceError.wrongOwner }
+        guard let pairing = try NASServicePairingStore.load(scopeID: scopeID) else { throw NASServiceError.unauthorized }
+        let runtime: BinDriveTunnelRuntime?
+        if pairing.profile.transport == "lan" { runtime = nil }
+        else { runtime = try requireStartupRuntime(BinDriveTunnelRuntimeStore.load()) }
+        let ledger = try await openOwnedLedger(catalog: catalog, scopeID: scopeID)
+        let directory = ledger.databaseURL.deletingLastPathComponent()
         let hasSource = FileManager.default.fileExists(atPath: directory.appendingPathComponent("rebuild-source.json").path)
         guard hasSource == FileManager.default.fileExists(atPath: directory.appendingPathComponent("namespace.sqlite").path) else { throw KernelError.notReady }
-        let namespace = hasSource ? try PreparedNamespaceStore(directory: directory, scope: scopeID, domain: owner.domainID, client: pairing.profile.clientID) : nil
+        let namespace = hasSource ? try PreparedNamespaceStore(directory: directory, scope: scopeID, domain: BinDrivePaths.nasDomainIdentifier, client: pairing.profile.clientID) : nil
         if let namespace, let plan = namespace.importPlan {
             guard try await catalog.rebuildCatalogContext() == RebuildCatalogContext(epoch: namespace.epoch, sourceSHA256: plan.sourceSHA256) else { throw KernelError.notReady }
         }
@@ -441,15 +567,17 @@ public actor NASKernelSession {
                 try PreparedNamespaceIdentityIndex(url: indexURL, sourceSHA256: namespace.sourceSHA256, scope: scopeID, epoch: namespace.epoch)
             }
         } else { index = nil }
+        let observationInterval: TimeInterval = role == .background ? (index != nil ? 180 : 30) : 0
         return try NASKernelSession(ledger: ledger, catalog: catalog, permit: permit,
             client: await NASServiceConnectionPool.shared.client(material: pairing, runtime: runtime, expectedScope: scopeID), profile: pairing.profile,
-            captures: directory.appendingPathComponent("Captures", isDirectory: true), root: root, namespace: namespace, discoveryIndex: index)
+            captures: directory.appendingPathComponent("Captures", isDirectory: true), root: root, namespace: namespace, discoveryIndex: index,
+            remoteObservationInterval: observationInterval)
     }
 
     /// The extension can receive callbacks while the main app is starting its
     /// tsnet helper. Absence of that short-lived runtime is a transport wait,
     /// not evidence that the durable catalog belongs to another writer.
-    static func requireStartupRuntime(_ runtime: BinDriveTailscaleRuntime?) throws -> BinDriveTailscaleRuntime {
+    static func requireStartupRuntime(_ runtime: BinDriveTunnelRuntime?) throws -> BinDriveTunnelRuntime {
         guard let runtime else { throw NASServiceError.retry }
         return runtime
     }
@@ -458,12 +586,14 @@ public actor NASKernelSession {
          client: any NASKernelTransport, profile: NASServicePairingProfile, captures: URL, root: URL? = nil,
          namespace: PreparedNamespaceStore? = nil, discoveryIndex: PreparedNamespaceIdentityIndex? = nil,
          historicalIdentityReview: RebuildHistoricalIdentityReview? = nil,
+         remoteObservationInterval: TimeInterval = 0,
          mayRun: @escaping @Sendable () -> Bool = { !SyncPauseState.isPaused }) throws {
         guard permit.state.mode == .kernel else { throw KernelCatalogError.wrongOwner }
         self.ledger = ledger; self.catalog = catalog; self.permit = permit
         self.client = client; self.profile = profile; self.captures = captures; self.mayRun = mayRun; observationRoot = root
         self.namespace = namespace; self.discoveryIndex = discoveryIndex
         self.historicalIdentityReview = namespace?.historicalIdentityReview ?? historicalIdentityReview
+        self.remoteObservationInterval = remoteObservationInterval
         hasRebuildImportPlan = namespace?.importPlan != nil
         processOwner = try KernelProcessOwner.current()
     }
@@ -478,61 +608,75 @@ public actor NASKernelSession {
 
     enum WorkLane: CaseIterable, Sendable { case projections, remote, discovery, local, baselines, conflicts, provisionalObservation, provisionalBinding, provisionalLocal, provisionalRetirement, dispatch }
 
+    // The single-pass recovery runner and production workers must process
+    // exactly the same lanes. Ordinary domains never start migration workers.
+    var activeLanes: [WorkLane] {
+        if Self.provisionalReimportEnabled && hasRebuildImportPlan {
+            return [.provisionalObservation, .provisionalBinding, .provisionalLocal, .provisionalRetirement]
+        }
+        if hasRebuildImportPlan {
+            return [.projections, .remote, .discovery, .local, .baselines, .conflicts, .dispatch]
+        }
+        return [.projections, .remote, .discovery, .dispatch]
+    }
+
     public func start(committed: @escaping @Sendable (RemoteDriveItem) -> Void,
                       failed: @escaping @Sendable (Error) -> Void,
                       recovered: @escaping @Sendable (String) -> Void = { _ in },
-                      laneHealth: @escaping @Sendable (Set<String>) -> Void = { _ in }) async {
-        // A fresh namespace never schedules legacy import/reconciliation workers.
-        // Disabled provisional lanes are omitted instead of spawning idle tasks.
-        let activeLanes: [WorkLane]
-        if namespace?.isFreshRemoteNamespace == true {
-            activeLanes = [.projections, .remote, .discovery, .dispatch]
-        } else if Self.provisionalReimportEnabled {
-            activeLanes = WorkLane.allCases
-        } else {
-            activeLanes = [.projections, .remote, .discovery, .local, .baselines, .conflicts, .dispatch]
-        }
-        let lanes: [(label: String, run: @Sendable () async throws -> Void)] = activeLanes.map { lane in
-            (label: "\(lane)", run: { [weak self] in
+                      laneHealth: @escaping @Sendable ([String: String]) -> Void = { _ in }) async {
+        let lanes: [(label: String, idleMaxInterval: Duration, run: @Sendable () async throws -> Bool)] = activeLanes.map { lane in
+            let maxIdle: Duration = switch lane {
+            case .remote, .discovery: .seconds(20)
+            case .projections, .dispatch: .seconds(30)
+            default: .seconds(30)
+            }
+            return (label: "\(lane)", idleMaxInterval: maxIdle, run: { [weak self] in
                 guard let self else { throw KernelLaneStop.ownerReleased }
-                try await self.runLane(lane, committed: committed)
+                return try await self.runLane(lane, committed: committed)
             })
         }
-        await workerSupervisor.start(labeledLanes: lanes, failed: failed, recovered: recovered, health: laneHealth)
+        await workerSupervisor.startAdaptive(labeledLanes: lanes, failed: failed, recovered: recovered, health: laneHealth)
+    }
+    public func wakeLanes() async {
+        await workerSupervisor.wakeAll()
     }
     public func stop() async {
         await workerSupervisor.stop()
     }
 
-    func runLane(_ lane: WorkLane, committed: @Sendable (RemoteDriveItem) -> Void) async throws {
-        try Task.checkCancellation(); guard mayRun() else { return }
-        if Self.provisionalReimportEnabled && hasRebuildImportPlan {
-            switch lane {
-            case .provisionalObservation, .provisionalBinding, .provisionalLocal, .provisionalRetirement: break
-            default: return
-            }
-        }
+    @discardableResult
+    func runLane(_ lane: WorkLane, committed: @Sendable (RemoteDriveItem) -> Void) async throws -> Bool {
+        try Task.checkCancellation(); guard mayRun() else { return false }
         switch lane {
-        case .projections: try await drainProjections(committed: committed)
+        case .projections: return try await drainProjections(committed: committed)
         case .remote:
-            if let root = observationRoot { try await drainRemote(root: root, committed: committed) }
+            if let root = observationRoot { return try await drainRemote(root: root, committed: committed) }
+            return false
         case .discovery:
-            if let root = observationRoot, discoveryIndex != nil { try await drainDiscovery(root: root, committed: committed) }
+            if let root = observationRoot, discoveryIndex != nil { return try await drainDiscovery(root: root, committed: committed) }
+            return false
         case .local:
             if let root = observationRoot { try await drainRebuildLocal(root: root) }
+            return false
         case .baselines:
             if let root = observationRoot { try await drainReservedRebuildBaselines(root: root, committed: committed) }
+            return false
         case .conflicts:
             if let root = observationRoot { try await drainRebuildConflictHandoffs(root: root, committed: committed) }
+            return false
         case .provisionalObservation:
             if Self.provisionalReimportEnabled, let root = observationRoot { try await drainProvisionalObservations(root: root) }
+            return false
         case .provisionalBinding:
             if Self.provisionalReimportEnabled, let root = observationRoot { try await drainProvisionalBindings(root: root) }
+            return false
         case .provisionalLocal:
             if Self.provisionalReimportEnabled, let root = observationRoot { try await drainProvisionalLocal(root: root) }
+            return false
         case .provisionalRetirement:
             if Self.provisionalReimportEnabled, let root = observationRoot { try await drainProvisionalRetirements(root: root) }
-        case .dispatch: try await drainDispatch(committed: committed)
+            return false
+        case .dispatch: return try await drainDispatch(committed: committed)
         }
     }
 
@@ -558,40 +702,48 @@ public actor NASKernelSession {
         return version != nil
     }
 
-    func writableHealth() async throws {
-        let health = try await client.health(scopeID: profile.scope, clientID: profile.clientID, expectedServiceID: profile.serviceID)
+    func cachedHealth(maxAge: TimeInterval) async throws -> NASServiceHealth {
+        let now = ProcessInfo.processInfo.systemUptime
+        if maxAge > 0, let cached = cachedServiceHealth, now - cached.observedAt < maxAge {
+            return cached.value
+        }
+        do {
+            let health = try await client.health(scopeID: profile.scope, clientID: profile.clientID, expectedServiceID: profile.serviceID)
+            cachedServiceHealth = (health, now)
+            return health
+        } catch {
+            cachedServiceHealth = nil
+            throw error
+        }
+    }
+
+    func invalidateHealthCache() {
+        cachedServiceHealth = nil
+    }
+
+    func writableHealth(maxCacheAge: TimeInterval = 0) async throws {
+        let health = try await cachedHealth(maxAge: maxCacheAge)
         let objectMode = try await usesObjectProtocol()
         let required = objectMode ? ["object-baselines", "conditional-object-mutations", "operation-status-v2", "object-versioned-content"] : ["create-file", "create-directory", "operation-status", "versioned-content"]
-        guard health.writeEnabled, Set(required).isSubset(of: Set(health.capabilities)) else { throw NASServiceError.retry }
+        guard health.writeEnabled, Set(required).isSubset(of: Set(health.capabilities)) else {
+            cachedServiceHealth = nil
+            throw NASServiceError.retry
+        }
         try Task.checkCancellation()
         guard mayRun() else { throw CancellationError() }
     }
 
     func drain(committed: @Sendable (RemoteDriveItem) -> Void) async throws {
-        if Self.provisionalReimportEnabled && hasRebuildImportPlan {
-            guard let root = observationRoot else { throw KernelError.notReady }
-            try await drainProvisionalObservations(root: root)
-            try await drainProvisionalBindings(root: root)
-            try await drainProvisionalLocal(root: root)
-            try await drainProvisionalRetirements(root: root)
-            return
-        }
         var failure: Error?
-        do { try await drainProjections(committed: committed) } catch { failure = error }
-        if let root = observationRoot {
-            do { try await drainRemote(root: root, committed: committed) } catch { failure = error }
-            if discoveryIndex != nil {
-                do { try await drainDiscovery(root: root, committed: committed) } catch { failure = error }
-            }
-            do { try await drainRebuildLocal(root: root) } catch { failure = error }
-            do { try await drainReservedRebuildBaselines(root: root, committed: committed) } catch { failure = error }
-            do { try await drainRebuildConflictHandoffs(root: root, committed: committed) } catch { failure = error }
+        for lane in activeLanes {
+            do { _ = try await runLane(lane, committed: committed) }
+            catch { failure = error }
         }
-        try await drainDispatch(committed: committed)
         if let failure { throw failure }
     }
 
-    func drainProjections(committed: @Sendable (RemoteDriveItem) -> Void) async throws {
+    @discardableResult
+    func drainProjections(committed: @Sendable (RemoteDriveItem) -> Void) async throws -> Bool {
         // Receipt replay is independent of network health and never reuploads.
         var failure: Error?
         let pending = try await ledger.pendingProjections(limit: 32, afterSequence: projectionCursor)
@@ -611,24 +763,35 @@ public actor NASKernelSession {
             catch { failure = error } // A held projection must not block unrelated objects.
         }
         if let failure { throw failure }
+        return !pending.isEmpty
     }
 
-    func drainDispatch(committed: @Sendable (RemoteDriveItem) -> Void) async throws {
+    @discardableResult
+    func drainDispatch(committed: @Sendable (RemoteDriveItem) -> Void) async throws -> Bool {
         try await recoverOwners()
         var failure: Error?
-        try await writableHealth()
-        for change in try await ledger.pendingNativeChanges(dispatchAt: Date()) {
-            do { committed(try await resumeNativeChange(change)) } catch { failure = error }
+        var didWork = false
+        let pendingChanges = try await ledger.pendingNativeChanges(dispatchAt: Date())
+        try await writableHealth(maxCacheAge: pendingChanges.isEmpty ? 15 : 0)
+        if !pendingChanges.isEmpty { didWork = true }
+        for change in pendingChanges {
+            do { committed(try await resumeNativeChange(change)) } catch { invalidateHealthCache(); failure = error }
         }
         // Alternate status recovery and new work so a missing reply cannot
         // indefinitely starve independent new operations.
         for _ in 0..<8 {
             try Task.checkCancellation()
-            guard mayRun() else { return }
+            guard mayRun() else { return didWork }
             let recovery = try await ledger.claimUncertain(owner: processOwner)
-            if let recovery { do { try await execute(recovery, recovery: true, committed: committed) } catch { failure = error } }
+            if let recovery {
+                didWork = true
+                do { try await execute(recovery, recovery: true, committed: committed) } catch { invalidateHealthCache(); failure = error }
+            }
             let ready = try await ledger.claim(owner: processOwner)
-            if let ready { do { try await execute(ready, recovery: false, committed: committed) } catch { failure = error } }
+            if let ready {
+                didWork = true
+                do { try await execute(ready, recovery: false, committed: committed) } catch { invalidateHealthCache(); failure = error }
+            }
             if recovery == nil && ready == nil { break }
         }
         if failure == nil, mayRun() {
@@ -636,6 +799,7 @@ public actor NASKernelSession {
             await pruneSettledBaselinesIfDue()
         }
         if let failure { throw failure }
+        return didWork
     }
 
     /// Periodically trims settled baseline import receipts and intents once
@@ -666,6 +830,9 @@ public actor NASKernelSession {
         let nowUptime = ProcessInfo.processInfo.systemUptime
         guard nowUptime >= nextCaptureReclaimAt else { return }
         nextCaptureReclaimAt = nowUptime + 3_600
+        // Expire previous unsafe-name skips after 6 hours so captures whose
+        // operations later committed are fairly re-evaluated.
+        captureReclaimSkippedUntil = captureReclaimSkippedUntil.filter { $0.value > nowUptime }
         do {
             let result = try await NASKernelNativeAdapter.reclaimCommittedCaptures(
                 storage: captures,
@@ -675,10 +842,11 @@ public actor NASKernelSession {
                 limit: 256,
                 scanLimit: 4_096,
                 dryRun: false,
-                skipNames: captureReclaimSkippedNames
+                skipNames: Set(captureReclaimSkippedUntil.keys)
             )
-            if captureReclaimSkippedNames.count < 16_384 {
-                captureReclaimSkippedNames.formUnion(result.unsafeNames)
+            let expiry = nowUptime + 21_600
+            for name in result.unsafeNames where captureReclaimSkippedUntil.count < 16_384 {
+                captureReclaimSkippedUntil[name] = expiry
             }
             if result.report.reclaimed > 0 {
                 // More aged committed captures may remain; run again sooner
@@ -751,4 +919,5 @@ public struct NASKernelModificationReady: Sendable {
     let metadataResponse: KernelCatalogObject?
     var confirmedCurrentContents = false
     public var hasContentResponse: Bool { contentResponse != nil || confirmedCurrentContents }
+    public var hasNativeResponse: Bool { hasContentResponse || metadataResponse != nil }
 }

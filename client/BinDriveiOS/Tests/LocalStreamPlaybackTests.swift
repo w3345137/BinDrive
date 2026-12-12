@@ -116,6 +116,7 @@ private final class LocalRangeHTTPServer: @unchecked Sendable {
         let controller = NativePlaybackController()
         controller.start(url: url)
         defer { controller.stop() }
+        XCTAssertEqual(controller.player?.currentItem?.preferredForwardBufferDuration ?? 0, 2.5, accuracy: 0.01)
         XCTAssertEqual(AVAudioSession.sharedInstance().category, .playback)
         let audioTracks = try await AVURLAsset(url: url).loadTracks(withMediaType: .audio)
         XCTAssertFalse(audioTracks.isEmpty, "MP4 流应含有可识别的音轨")

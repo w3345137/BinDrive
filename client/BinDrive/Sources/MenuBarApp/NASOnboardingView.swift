@@ -94,7 +94,7 @@ struct NASOnboardingCard: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text("外网访问（可选）").font(.caption.weight(.semibold))
                 Text(model.remoteAccessEnabled
-                     ? "通过 Tailscale 加密组网，离开局域网也能连接 NAS"
+                     ? "通过自建加密组网，离开局域网也能直连 NAS"
                      : "不开启，仅局域网内使用")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -107,19 +107,11 @@ struct NASOnboardingCard: View {
         }
         if model.remoteAccessEnabled {
             fieldRow("地址") {
-                TextField("NAS 的 Tailscale 地址，如 100.x.x.x:5001", text: $model.tailscaleTarget)
+                TextField("NAS 的组网地址，如 100.64.0.1:5001", text: $model.tunnelTarget)
             }
-            HStack {
-                Text("需先在 NAS 上安装 Tailscale 套件并登录账号，地址可稍后再填。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("查看教程") {
-                    NSWorkspace.shared.open(URL(string: "https://tailscale.com/kb/1131/synology/")!)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-            }
+            Text("需先在 NAS 上接入 BinDrive 远程组网，地址可稍后再填。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
             if !model.remoteAccessSectionIsValid {
                 Text("格式应为「主机:端口」，例如 100.64.0.1:5001")
                     .font(.caption2)

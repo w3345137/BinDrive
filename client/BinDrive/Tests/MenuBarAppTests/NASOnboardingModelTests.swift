@@ -70,9 +70,9 @@ final class NASOnboardingModelTests: XCTestCase {
         XCTAssertTrue(model.remoteAccessSectionIsValid)
         model.remoteAccessEnabled = true
         XCTAssertTrue(model.remoteAccessSectionIsValid)
-        model.tailscaleTarget = "100.64.0.1:5001"
+        model.tunnelTarget = "100.64.0.1:5001"
         XCTAssertTrue(model.remoteAccessSectionIsValid)
-        model.tailscaleTarget = "not-a-target"
+        model.tunnelTarget = "not-a-target"
         XCTAssertFalse(model.remoteAccessSectionIsValid)
         model.remoteAccessEnabled = false
         XCTAssertTrue(model.remoteAccessSectionIsValid)

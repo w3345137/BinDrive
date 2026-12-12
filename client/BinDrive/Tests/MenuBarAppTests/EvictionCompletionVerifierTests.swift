@@ -9,6 +9,9 @@ import Darwin
         XCTAssertFalse(PendingUploadConfirmationState(isUploaded: true, isUploading: false).needsConfirmation)
         XCTAssertTrue(PendingUploadConfirmationState(isUploaded: false, isUploading: false).isKnownUploading)
         XCTAssertTrue(PendingUploadConfirmationState(isUploaded: true, isUploading: true).needsConfirmation)
+        let downloading = PendingUploadConfirmationState(isUploaded: false, isUploading: false, isDownloading: true)
+        XCTAssertFalse(downloading.isKnownUploading)
+        XCTAssertTrue(downloading.needsConfirmation)
         let unknown = PendingUploadConfirmationState(isUploaded: nil, isUploading: nil)
         XCTAssertFalse(unknown.isKnownUploading); XCTAssertTrue(unknown.needsConfirmation)
     }

@@ -83,6 +83,11 @@ final class PinnedFileMaterializer: @unchecked Sendable {
     private func read() -> Error? {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        // The native request may have finished before we resolve its URL.
+        // A metadata-only check avoids reopening a file that is already local.
+        var resident = stat()
+        if lstat(url.path, &resident) == 0, (resident.st_mode & S_IFMT) == S_IFREG,
+           resident.st_flags & UInt32(SF_DATALESS) == 0, resident.st_size == expectedSize { return nil }
         var coordinationError: NSError?
         var readError: Error?
         coordinator.coordinate(readingItemAt: url, options: .withoutChanges, error: &coordinationError) { readableURL in

@@ -143,7 +143,7 @@ enum AppCLI {
 
     /// Paused-only endpoint retarget. It keeps the paired server pin and the
     /// client identity; only host/port/serverName/transport change. Used to move
-    /// an existing pairing between the LAN address and the Tailscale address.
+    /// an existing pairing between the LAN address and the self-hosted tunnel address.
     @MainActor static func retargetNASSyncEndpoint(host: String, port: Int, serverName: String, transport: String) async throws {
         guard SyncPauseState.isPaused,
               let configuration = try SharedNASConfigurationStore.loadConfiguration() else {
@@ -630,7 +630,7 @@ enum AppCLI {
         guard let configuration = try SharedNASConfigurationStore.loadConfiguration() else { throw NASServiceError.invalidConfiguration }
         let scope = kernelPairingScope() ?? configuration.localUploadScopeID
         guard let material = try NASServicePairingStore.load(scopeID: scope) else { throw NASServiceError.invalidConfiguration }
-        let runtime = material.profile.transport == "lan" ? nil : try BinDriveTailscaleRuntimeStore.load()
+        let runtime = material.profile.transport == "lan" ? nil : try BinDriveTunnelRuntimeStore.load()
         let client = try material.routedClient(runtime: runtime, expectedScope: scope)
         let health = try await client.health(scopeID: scope, clientID: material.profile.clientID, expectedServiceID: material.profile.serviceID)
         guard health.capabilities.contains("object-feed-v1") else { throw KernelError.notReady }
@@ -648,7 +648,7 @@ enum AppCLI {
         guard let material = try NASServicePairingStore.load(scopeID: scope) else {
             throw NASServiceError.invalidConfiguration
         }
-        let runtime = material.profile.transport == "lan" ? nil : try BinDriveTailscaleRuntimeStore.load()
+        let runtime = material.profile.transport == "lan" ? nil : try BinDriveTunnelRuntimeStore.load()
         let client = try material.routedClient(runtime: runtime, expectedScope: scope)
         let health = try await client.health(scopeID: scope,
             clientID: material.profile.clientID, expectedServiceID: material.profile.serviceID)

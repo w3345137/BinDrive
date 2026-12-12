@@ -13,7 +13,7 @@ final class LicenseModelTests: XCTestCase {
         let url = try XCTUnwrap(components.url)
 
         XCTAssertEqual(LicenseModel.activationToken(from: url), token)
-        XCTAssertNil(LicenseModel.activationToken(from: URL(string: "https://github.com/w3345137/BinDrive?token=x")!))
+        XCTAssertNil(LicenseModel.activationToken(from: URL(string: "https://github.com/w3345137/BinDrive/?token=x")!))
         XCTAssertNil(LicenseModel.activationToken(from: URL(string: "bindrive://other?token=x")!))
         XCTAssertNil(LicenseModel.activationToken(from: URL(string: "bindrive://activate")!))
     }

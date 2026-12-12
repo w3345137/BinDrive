@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 type ObjectMutation struct {
@@ -361,7 +362,7 @@ func (c *ObjectCatalog) Apply(ctx context.Context, r ObjectMutation, body io.Rea
 			return empty, e
 		}
 	}
-	work, e = c.prepareWorkWithStage(ctx, r, body, staged)
+	work, e = c.prepareWorkWithStage(ctx, r, body, staged, yield)
 	if e != nil {
 		return empty, e
 	}
@@ -384,10 +385,10 @@ func (c *ObjectCatalog) Apply(ctx context.Context, r ObjectMutation, body io.Rea
 	return finish(work)
 }
 func (c *ObjectCatalog) prepareWork(ctx context.Context, r ObjectMutation, body io.Reader) (objectWork, error) {
-	return c.prepareWorkWithStage(ctx, r, body, nil)
+	return c.prepareWorkWithStage(ctx, r, body, nil, nil)
 }
 
-func (c *ObjectCatalog) prepareWorkWithStage(ctx context.Context, r ObjectMutation, body io.Reader, prestaged *objectPrestage) (objectWork, error) {
+func (c *ObjectCatalog) prepareWorkWithStage(ctx context.Context, r ObjectMutation, body io.Reader, prestaged *objectPrestage, yield func(func() error) error) (objectWork, error) {
 	if r.Action == "restore-trash" {
 		return c.prepareExperimentalRestore(ctx, r)
 	}
@@ -411,7 +412,7 @@ func (c *ObjectCatalog) prepareWorkWithStage(ctx context.Context, r ObjectMutati
 		if old.Client != r.Client || old.NativeID != r.NativeID || old.Revision != r.ExpectedRevision || old.Deleted || old.Observation.Path == "" {
 			return work, ErrConflict
 		}
-		if _, e = c.check(ctx, old); e != nil {
+		if e = c.checkMutationSource(ctx, old); e != nil {
 			return work, e
 		}
 		if (r.Action == "replace" || r.Action == "set-mtime") && old.Observation.Kind != "file" {
@@ -570,27 +571,65 @@ func (c *ObjectCatalog) prepareWorkWithStage(ctx context.Context, r ObjectMutati
 		if e = c.stage.Sync(); e != nil {
 			return work, e
 		}
-		observed, e := observeEntry(ctx, c.stage, work.NewName, work.Destination, c.max)
+		var observed ObjectObservation
+		if prestaged != nil {
+			observed = prestaged.observation
+			observed.Path = work.Destination
+			e = c.checkStage(ctx, work.NewName, observed)
+		} else {
+			observed, e = observeEntry(ctx, c.stage, work.NewName, work.Destination, c.max)
+		}
 		if e != nil {
 			return work, e
 		}
 		if observed.Kind == "file" && (observed.SHA256 != r.SHA256 || observed.Size != r.Size) {
 			return work, ErrConflict
 		}
-		if prestaged != nil {
-			expected := prestaged.observation
-			expected.Path = work.Destination
-			if !sameObjectBytes(observed, expected) || observed.CTime != expected.CTime {
-				return work, ErrUncertain
-			}
-		}
 		work.Staged = &observed
 	}
-	if e := c.protectBefore(ctx, &work); e != nil {
+	if yield != nil && work.Before != nil && work.Before.Observation.Kind == "file" {
+		// The operation stream is exclusive. Do not reserve the entire catalog
+		// during the independent protection copy or a same-tick verification.
+		before := *work.Before
+		if e := yield(func() error {
+			if r.Action == "move" && time.Since(time.Unix(0, before.Observation.CTime)) < time.Second {
+				_, err := c.check(ctx, before)
+				return err
+			}
+			return c.protectBefore(ctx, &work)
+		}); e != nil {
+			return work, e
+		}
+		current, err := c.record(ctx, before.ID)
+		if err != nil {
+			return work, err
+		}
+		if current != before {
+			return work, ErrConflict
+		}
+		if err = c.rejectOverlappingWork(ctx, work); err != nil {
+			return work, err
+		}
+		if err = c.checkMutationSource(ctx, current); err != nil {
+			return work, err
+		}
+	} else if e := c.protectBefore(ctx, &work); e != nil {
 		return work, e
 	}
 	return work, nil
 }
+func (c *ObjectCatalog) checkStage(ctx context.Context, name string, expected ObjectObservation) error {
+	now, err := observeEntryWithMode(ctx, c.stage, name, expected.Path, c.max, false)
+	if err != nil {
+		return err
+	}
+	expected.SHA256, expected.MD5, expected.DigestVersion = "", "", 0
+	if !observationMatches(now, expected) {
+		return ErrConflict
+	}
+	return nil
+}
+
 func (c *ObjectCatalog) requireEmpty(path string) error {
 	f, e := c.walker.openPath(path)
 	if e != nil {
@@ -606,6 +645,37 @@ func (c *ObjectCatalog) requireEmpty(path string) error {
 	}
 	return nil
 }
+
+// The catalog already holds a verified digest. Require the same physical
+// object and unchanged stat (including ctime) before reusing that evidence.
+// Unidentified legacy files retain the original full comparison.
+func (c *ObjectCatalog) checkMutationSource(ctx context.Context, record ObjectRecord) error {
+	if record.Observation.Kind == "file" && objectHash(record.Observation.PhysicalID) && objectHash(record.Observation.SHA256) {
+		return c.verifyImportSeal(ctx, record.Observation)
+	}
+	_, err := c.check(ctx, record)
+	return err
+}
+
+// Hash a published file without occupying the global writer. The prepared
+// operation still owns both paths. Recheck the exact observation after yield
+// so a same-size external write during admission cannot receive a receipt.
+func (c *ObjectCatalog) observePublication(ctx context.Context, path string, yield func(func() error) error) (ObjectObservation, error) {
+	found, err := c.observePath(ctx, path, false)
+	if err != nil || found.Kind != "file" {
+		return found, err
+	}
+	err = yield(func() error {
+		var readErr error
+		found, readErr = c.observe(ctx, path)
+		return readErr
+	})
+	if err != nil {
+		return ObjectObservation{}, err
+	}
+	return found, c.verifyImportSeal(ctx, found)
+}
+
 func sameObjectBytes(a, b ObjectObservation) bool {
 	return a.Kind == b.Kind && a.Device == b.Device && a.Inode == b.Inode && (b.PhysicalID == "" || a.PhysicalID == b.PhysicalID) && a.Size == b.Size && a.SHA256 == b.SHA256 && a.receiptFormat(b).MD5 == b.MD5 && (a.Kind == "directory" || a.MTime == b.MTime)
 }
@@ -635,8 +705,40 @@ func (c *ObjectCatalog) finishWorkYielding(ctx context.Context, w objectWork, yi
 	if r.Action == "restore-trash" {
 		return c.finishExperimentalRestore(ctx, w)
 	}
-	if e := yield(func() error { return c.verifyProtection(ctx, w) }); e != nil {
-		return empty, c.review(ctx, w)
+	// Admission failure leaves the original operation prepared for retry.
+	// Only a failed proof, observed after successful re-entry, needs review.
+	verify := func(task func() error) error {
+		var proofErr error
+		if err := yield(func() error { proofErr = task(); return nil }); err != nil {
+			return err
+		}
+		if proofErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return c.review(ctx, w)
+		}
+		return nil
+	}
+	if len(w.Protected) > 0 || w.Before != nil && (evacuatesObject(r.Action) || r.Action == "replace" || r.Action == "set-mtime") {
+		if e := verify(func() error { return c.verifyProtection(ctx, w) }); e != nil {
+			return empty, e
+		}
+	}
+	retained := func() (ObjectObservation, error) {
+		var old ObjectObservation
+		read := func() error {
+			var err error
+			old, err = observeEntry(ctx, c.stage, w.OldName, w.Before.Observation.Path, c.max)
+			return err
+		}
+		var err error
+		if w.Before.Observation.Kind == "file" {
+			err = yield(read)
+		} else {
+			err = read()
+		}
+		return old, err
 	}
 	if e := ctx.Err(); e != nil {
 		return empty, e
@@ -670,14 +772,17 @@ func (c *ObjectCatalog) finishWorkYielding(ctx context.Context, w objectWork, yi
 	// Recognize a publication made before a crash/receipt by exact inode and
 	// content, never merely the same destination path or equal bytes.
 	if !evacuatesObject(r.Action) {
-		found, e := c.observe(ctx, w.Destination)
+		found, e := c.observePublication(ctx, w.Destination, yield)
 		expected := w.Staged
 		if r.Action == "move" {
 			expected = &w.Before.Observation
 		}
 		if e == nil && sameObjectBytes(found, *expected) {
 			if w.Before != nil && r.Action != "move" {
-				old, err := observeEntry(ctx, c.stage, w.OldName, w.Before.Observation.Path, c.max)
+				old, err := retained()
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					return empty, err
+				}
 				if err != nil || !sameObjectBytes(old, w.Before.Observation) {
 					return empty, c.review(ctx, w)
 				}
@@ -694,18 +799,19 @@ func (c *ObjectCatalog) finishWorkYielding(ctx context.Context, w objectWork, yi
 			return empty, e
 		}
 	}
+	var movedSource *ObjectObservation
 	if w.Before != nil {
-		old, e := observeEntry(ctx, c.stage, w.OldName, w.Before.Observation.Path, c.max)
+		old, e := retained()
 		if errors.Is(e, os.ErrNotExist) {
 			if e = c.checkParent(w.SourceParent); e != nil {
 				return empty, e
 			}
-			if _, e = c.check(ctx, *w.Before); e != nil {
+			if e = c.checkMutationSource(ctx, *w.Before); e != nil {
 				return empty, e
 			}
-			source, name, e := c.parent(w.Before.Observation.Path)
-			if e != nil {
-				return empty, e
+			source, name, openErr := c.parent(w.Before.Observation.Path)
+			if openErr != nil {
+				return empty, openErr
 			}
 			defer source.Close()
 			if e = unix.Renameat2(int(source.Fd()), name, int(c.stage.Fd()), w.OldName, unix.RENAME_NOREPLACE); e != nil {
@@ -717,10 +823,16 @@ func (c *ObjectCatalog) finishWorkYielding(ctx context.Context, w objectWork, yi
 			if e = c.stage.Sync(); e != nil {
 				return empty, e
 			}
-			old, e = observeEntry(ctx, c.stage, w.OldName, w.Before.Observation.Path, c.max)
+			old, e = retained()
+		}
+		if e != nil && !errors.Is(e, os.ErrNotExist) {
+			return empty, e
 		}
 		if e != nil || !sameObjectBytes(old, w.Before.Observation) {
 			return empty, c.review(ctx, w)
+		}
+		if r.Action == "move" {
+			movedSource = &old
 		}
 		if evacuatesObject(r.Action) {
 			if old.Kind == "directory" {
@@ -730,10 +842,10 @@ func (c *ObjectCatalog) finishWorkYielding(ctx context.Context, w objectWork, yi
 				}
 				f := os.NewFile(uintptr(fd), "retained-directory")
 				if len(w.Tree) > 0 {
-					err := yield(func() error { return c.verifyTree(ctx, f, w.Tree, w.Before.Observation.Path) })
+					err := verify(func() error { return c.verifyTree(ctx, f, w.Tree, w.Before.Observation.Path) })
 					f.Close()
 					if err != nil {
-						return empty, c.review(ctx, w)
+						return empty, err
 					}
 				} else {
 					names, e := f.Readdirnames(1)
@@ -763,8 +875,10 @@ func (c *ObjectCatalog) finishWorkYielding(ctx context.Context, w objectWork, yi
 		stageName = w.OldName
 		expected = &w.Before.Observation
 	}
-	source, e := observeEntry(ctx, c.stage, stageName, w.Destination, c.max)
-	if e != nil || !sameObjectBytes(source, *expected) {
+	if movedSource != nil {
+		expected = movedSource
+	}
+	if e = c.checkStage(ctx, stageName, *expected); e != nil {
 		return empty, c.review(ctx, w)
 	}
 	if e = unix.Renameat2(int(c.stage.Fd()), stageName, int(destination.Fd()), name, unix.RENAME_NOREPLACE); e != nil {
@@ -779,8 +893,11 @@ func (c *ObjectCatalog) finishWorkYielding(ctx context.Context, w objectWork, yi
 	if e = destination.Sync(); e != nil {
 		return empty, e
 	}
-	found, e := c.observe(ctx, w.Destination)
-	if e != nil || !sameObjectBytes(found, *expected) {
+	found, e := c.observePublication(ctx, w.Destination, yield)
+	if e != nil {
+		return empty, e
+	}
+	if !sameObjectBytes(found, *expected) {
 		return empty, c.review(ctx, w)
 	}
 	if e = c.uniqueName(w.Destination, true); e != nil {
@@ -842,36 +959,18 @@ func (c *ObjectCatalog) commitWork(ctx context.Context, w objectWork, observed O
 		return receipt, e
 	}
 	if r.Action == "move" && o.Observation.Kind == "directory" {
-		rows, e := tx.QueryContext(ctx, "SELECT payload FROM objects WHERE deleted=0 AND path_key>=? AND path_key<?", pathKey(w.Before.Observation.Path)+"/", pathKey(w.Before.Observation.Path)+"0")
+		// One set update retains the existing per-object feed triggers. The
+		// display path and its folded key can have different Unicode lengths.
+		oldPath, newPath := w.Before.Observation.Path, o.Observation.Path
+		oldKey := pathKey(oldPath)
+		_, e = tx.ExecContext(ctx, `UPDATE objects SET
+            path_key=?1 || substr(path_key,length(?2)+1),
+            payload=json_set(payload,'$.observation.path',?3 || substr(json_extract(payload,'$.observation.path'),length(?4)+1))
+            WHERE deleted=0 AND path_key>=?2||'/' AND path_key<?2||'0'
+              AND substr(json_extract(payload,'$.observation.path'),1,length(?4)+1)=?4||'/'`,
+			pathKey(newPath), oldKey, newPath, oldPath)
 		if e != nil {
 			return receipt, e
-		}
-		var descendants []ObjectRecord
-		for rows.Next() {
-			var raw string
-			if e = rows.Scan(&raw); e != nil {
-				rows.Close()
-				return receipt, e
-			}
-			var child ObjectRecord
-			if e = json.Unmarshal([]byte(raw), &child); e != nil {
-				rows.Close()
-				return receipt, e
-			}
-			if strings.HasPrefix(child.Observation.Path, w.Before.Observation.Path+"/") {
-				child.Observation.Path = o.Observation.Path + strings.TrimPrefix(child.Observation.Path, w.Before.Observation.Path)
-				descendants = append(descendants, child)
-			}
-		}
-		e = rows.Err()
-		rows.Close()
-		if e != nil {
-			return receipt, e
-		}
-		for _, child := range descendants {
-			if e = save(child); e != nil {
-				return receipt, e
-			}
 		}
 	}
 	if evacuatesObject(r.Action) {

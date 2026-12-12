@@ -904,6 +904,62 @@ final class MenuBarIconHidingTests: XCTestCase {
             XCTAssertTrue(error is CancellationError)
         }
     }
+
+    func testPeriodicReconciliationDoesNotSpinWhenWaitingForUserArrangement() {
+        XCTAssertFalse(MenuBarIconHidingModel.shouldRunPeriodicReconciliation(
+            inventoryChanged: false,
+            policySatisfied: false,
+            layoutPhase: "needs-user-arrangement",
+            inputIsQuiet: true
+        ))
+        XCTAssertTrue(MenuBarIconHidingModel.shouldRunPeriodicReconciliation(
+            inventoryChanged: true,
+            policySatisfied: false,
+            layoutPhase: "needs-user-arrangement",
+            inputIsQuiet: false
+        ))
+        XCTAssertTrue(MenuBarIconHidingModel.shouldRunPeriodicReconciliation(
+            inventoryChanged: false,
+            policySatisfied: false,
+            layoutPhase: "observing",
+            inputIsQuiet: true
+        ))
+        XCTAssertFalse(MenuBarIconHidingModel.shouldRunPeriodicReconciliation(
+            inventoryChanged: false,
+            policySatisfied: true,
+            layoutPhase: "healthy",
+            inputIsQuiet: true
+        ))
+        XCTAssertTrue(MenuBarIconHidingModel.shouldRunPeriodicReconciliation(
+            inventoryChanged: false,
+            policySatisfied: true,
+            layoutPhase: "deferred-auto-recovery",
+            inputIsQuiet: true,
+            hasActionableRecovery: true
+        ))
+        XCTAssertFalse(MenuBarIconHidingModel.shouldRunPeriodicReconciliation(
+            inventoryChanged: false,
+            policySatisfied: true,
+            layoutPhase: "deferred-auto-recovery",
+            inputIsQuiet: false,
+            hasActionableRecovery: true
+        ))
+    }
+
+    func testSystemUIServerGetsCleanStatusSymbols() {
+        XCTAssertEqual(
+            MenuBarIconHidingModel.statusSymbol(bundleID: "com.apple.systemuiserver", identity: "com.apple.systemuiserver|item-0 时间机器"),
+            "clock.arrow.circlepath"
+        )
+        XCTAssertEqual(
+            MenuBarIconHidingModel.statusSymbol(bundleID: "com.apple.systemuiserver", identity: "com.apple.systemuiserver|vpn"),
+            "network.badge.shield.half.filled"
+        )
+        XCTAssertEqual(
+            MenuBarIconHidingModel.statusSymbol(bundleID: "com.apple.systemuiserver", identity: "com.apple.systemuiserver|item-0"),
+            "menubar.rectangle"
+        )
+    }
 }
 
 @MainActor

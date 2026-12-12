@@ -168,6 +168,15 @@ final class FileProviderContractTests: XCTestCase {
             current: file(folder: true), changedFields: [.filename], hasNewContents: false))
     }
 
+    func testLocalDateFieldsNeverConsumeBodyMoveOrFileModificationTime() {
+        XCTAssertTrue(FileProviderItem.areLocalDateFields([.lastUsedDate]))
+        XCTAssertTrue(FileProviderItem.areLocalDateFields([.creationDate, .lastUsedDate]))
+        for field: NSFileProviderItemFields in [.contents, .filename, .parentItemIdentifier, .contentModificationDate] {
+            XCTAssertFalse(FileProviderItem.areLocalDateFields([.lastUsedDate, field]))
+        }
+        XCTAssertFalse(FileProviderItem.areLocalDateFields([]))
+    }
+
     func testFolderTimestampNotificationDoesNotBecomeAMutationOrConsumeRealChanges() {
         func folder(_ name: String = "dir", parent: String = "root", version: String = "old", isFolder: Bool = true, id: String = "id") -> FileProviderItem {
             FileProviderItem(identifier: .init(id), parentIdentifier: .init(parent), filename: name,
@@ -777,6 +786,23 @@ extension FileProviderContractTests {
         XCTAssertEqual(pinnedFolder.decorations?.map(\.rawValue), ["com.workbuddy.bindrive.fileprovider.v5.pinned"])
     }
 
+    func testSharedFetchRequiresCallerRevisionAndNeverUsesSizeAsSharedIdentity() throws {
+        func file(tag: String?) -> RemoteDriveItem {
+            RemoteDriveItem(id: "item", parentID: "root", name: "A", relativePath: "A", isFolder: false,
+                isRoot: false, isDeleted: false, size: 42, modifiedAt: nil, eTag: tag, cTag: tag, quickXorHash: nil)
+        }
+        let caller = UUID()
+        typealias Key = FileProviderFetchFlightCoordinator.Key
+        let current = file(tag: "v2")
+        XCTAssertThrowsError(try Key.forRequest(current, rootID: "root", requested: Data("v1".utf8), requestID: caller)) {
+            XCTAssertEqual(($0 as NSError).code, NSFileProviderError.versionNoLongerAvailable.rawValue)
+        }
+        XCTAssertEqual(try Key.forRequest(current, rootID: "root", requested: Data("v2".utf8), requestID: caller),
+                       try Key.forRequest(current, rootID: "root", requested: nil, requestID: UUID()))
+        XCTAssertNotEqual(try Key.forRequest(file(tag: nil), rootID: "root", requested: nil, requestID: caller),
+                          try Key.forRequest(file(tag: nil), rootID: "root", requested: nil, requestID: UUID()))
+    }
+
     func testFetchCompletionOnceGuardAndFlightCoordinatorDedup() async throws {
         var delivered = 0
         let completion = FileProviderFetchCompletion { _, _, _ in delivered += 1 }
@@ -792,20 +818,48 @@ extension FileProviderContractTests {
 
         let leaderURL = tempDir.appendingPathComponent("leader.bin")
         let followerURL = tempDir.appendingPathComponent("follower.bin")
-        let leaderRole = try await coordinator.join(key: key, destinationURL: leaderURL)
+        let owner = UUID()
+        let leaderRole = try await coordinator.join(key: key, destinationURL: leaderURL, requestID: owner)
         guard case .leader = leaderRole else { return XCTFail("First caller must be leader") }
 
+        let cancelledURL = tempDir.appendingPathComponent("cancelled.bin")
+        let abandoned = Task { try await coordinator.join(key: key, destinationURL: cancelledURL) }
+        try await Task.sleep(for: .milliseconds(20))
+        abandoned.cancel()
+        do { _ = try await abandoned.value; XCTFail("Cancelled follower returned valid content") }
+        catch is CancellationError {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cancelledURL.path))
         let followerTask = Task {
             try await coordinator.join(key: key, destinationURL: followerURL)
         }
         try await Task.sleep(for: .milliseconds(30))
+        await coordinator.cancelRequest(owner) { XCTFail("A live follower still needs the transport") }
         try Data("hello-nas".utf8).write(to: leaderURL)
-        await coordinator.finishSuccess(key: key, sourceURL: leaderURL)
+        let settled = expectation(description: "live follower settles the shared download")
+        let result = await coordinator.finishSuccess(key: key, sourceURL: leaderURL) { accepted in
+            XCTAssertTrue(accepted)
+            settled.fulfill()
+        }
+        await result.delivered(false)
 
         let followerRole = try await followerTask.value
         guard case .follower(let url) = followerRole else { return XCTFail("Second caller must be follower") }
-        XCTAssertEqual(url, followerURL)
+        await url.outcome.delivered(true)
+        await fulfillment(of: [settled], timeout: 1)
+        XCTAssertEqual(url.url, followerURL)
         XCTAssertEqual(try Data(contentsOf: followerURL), Data("hello-nas".utf8))
+    }
+
+    func testCancelledDeliveryDefersOnlyWhenNoRequestAccepted() async {
+        let settled = expectation(description: "deferred once")
+        let outcome = FileProviderFetchFlightCoordinator.Outcome(requests: 2) { accepted in
+            XCTAssertFalse(accepted)
+            settled.fulfill()
+        }
+        await outcome.delivered(false)
+        await outcome.delivered(false)
+        await outcome.delivered(true)
+        await fulfillment(of: [settled], timeout: 1)
     }
 
     func testPersistedMaterializedAnchorDownloadNowAndAutoReleaseRules() async throws {
@@ -907,5 +961,46 @@ extension FileProviderContractTests {
         try await reopened.clearPersistedMaterializedAnchor()
         let cleared = try await reopened.persistedMaterializedSetState()
         XCTAssertNil(cleared.anchorData)
+    }
+
+    func testManualRetryRetiresFailedDownloadsWithoutDroppingHistoryOrFailedUploads() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bindrive-manual-retry-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try await MetadataStore.open(databaseURL: dir.appendingPathComponent("meta.sqlite"))
+
+        let failedDownloadID = try await store.startTransfer(
+            direction: .download, relativePath: "Reports/Deck.pptx", totalBytes: 100_000_000, requestSource: .application
+        )
+        try await store.failTransfer(
+            id: failedDownloadID, error: "内核指定版本下载失败：NAS 链路短暂波动，请稍后重试"
+        )
+        let failedUploadID = try await store.startTransfer(
+            direction: .upload, relativePath: "Reports/Draft.docx", totalBytes: 4_096
+        )
+        try await store.failTransfer(
+            id: failedUploadID, error: "远端冲突"
+        )
+
+        let before = try await store.transfersForFileProviderBadges(includeCompleted: false)
+        XCTAssertEqual(before.filter(\.requiresAttention).count, 2)
+
+        let retryPaths = try await store.retireFailedDownloadsForManualRetry(before: Date().addingTimeInterval(5), limit: 20)
+        XCTAssertEqual(retryPaths, ["Reports/Deck.pptx"])
+
+        let after = try await store.transfersForFileProviderBadges(includeCompleted: false)
+        XCTAssertEqual(after.filter { $0.direction == .download && $0.requiresAttention }.count, 0)
+        XCTAssertEqual(after.filter { $0.direction == .upload && $0.requiresAttention }.count, 1)
+
+        let history = try await store.recentTransfers(direction: .download, limit: 10, reconcileRetiredStatus: false)
+        XCTAssertTrue(history.contains(where: { $0.id == failedDownloadID && $0.status == .failed }))
+
+        // Also confirm friendly Chinese retry message retires via reconcileRecoveredTransportPresentation.
+        let dl2 = try await store.startTransfer(
+            direction: .download, relativePath: "Reports/Deck2.pptx", totalBytes: 100, requestSource: .application
+        )
+        try await store.failTransfer(id: dl2, error: "内核指定版本下载失败：NAS 链路短暂波动，请稍后重试")
+        let retired = try await store.reconcileRecoveredTransportPresentation(before: Date().addingTimeInterval(5))
+        XCTAssertEqual(retired, 1)
     }
 }

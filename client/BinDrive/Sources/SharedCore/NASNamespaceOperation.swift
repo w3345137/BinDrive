@@ -80,8 +80,18 @@ public struct NamespaceActivityRecord: Sendable, Equatable, Identifiable {
 /// Only Finder's known metadata file is local-only. Do not exclude arbitrary
 /// dotfiles or a user-created directory with the same name.
 public enum NASUploadPolicy {
+    // Called with internal SQL column names only. Most rows bypass the Swift callback.
+    static func syncableFileSQL(_ column: String) -> String {
+        "(instr(\(column), '.DS_Store') = 0 OR bindrive_finder_metadata(\(column)) = 0)"
+    }
+
     public static func keepsLocalOnly(name: String, isFolder: Bool) -> Bool {
-        !isFolder && name == ".DS_Store"
+        guard !isFolder else { return false }
+        if name == ".DS_Store" { return true }
+        let prefix = ".DS_Store "
+        guard name.hasPrefix(prefix) else { return false }
+        let suffix = name.utf8.dropFirst(prefix.utf8.count)
+        return !suffix.isEmpty && suffix.allSatisfy { (48...57).contains($0) }
     }
 }
 

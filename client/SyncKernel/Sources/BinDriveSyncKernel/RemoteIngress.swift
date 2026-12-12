@@ -59,7 +59,7 @@ extension SyncKernelStore {
     /// An import may already have adopted the exact result of an older
     /// directory metadata refresh. Consuming that historical receipt does not
     /// publish anything or acknowledge Finder: the original inbox payload and
-    /// the independently validated baseline receipt remain durable evidence.
+    /// the exact version installed by validated import remain durable evidence.
     /// Moves, replacements, content changes and later local operations are not
     /// covered by this narrow idempotence rule.
     public func resolveRemoteCoveredByBaseline(_ receipt: NASObjectRefreshReceipt) throws -> Bool {
@@ -81,13 +81,10 @@ extension SyncKernelStore {
             let client = receipt.request.client
             guard let row = try db.rows("SELECT payload,admitted FROM remote_inbox WHERE client=? AND sequence=?", [.text(client), .integer(receipt.sequence)]).first,
                   row[0] == (try KernelEncoding.encode(receipt)) else { throw KernelError.notReady }
-            guard let baseline = try importedBaseline(objectID: new.native_id),
-                  baseline.receipt.object == new,
-                  let current = try objectVersion(new.native_id), current.record == new,
-                  current.parentID == baseline.observation.parentID,
-                  current.localGeneration == (baseline.request.legacy_base?.generation ?? baseline.request.local_generation),
-                  try objectState(new.native_id) == nil else { return false }
-            try baseline.validate(scope: scopeID, domain: domainID)
+            // Only baseline import installs an initial version with no operation.
+            // Once compacted, the inbox receipt and that version still agree exactly.
+            guard let current = try objectVersion(new.native_id), current.record == new,
+                  current.operationID == nil, try objectState(new.native_id) == nil else { return false }
             if row[1] == "1" { return true }
             guard row[1] == "0" else { throw KernelError.schemaMismatch }
             try db.execute("UPDATE remote_inbox SET admitted=1 WHERE client=? AND sequence=? AND admitted=0", [.text(client), .integer(receipt.sequence)])
@@ -169,7 +166,7 @@ extension SyncKernelStore {
             let proofs = Dictionary(uniqueKeysWithValues: local.map { ($0.nativeID, $0) })
             let directoryTimesOnly = receipt.updatesOnlyDirectoryTimes
             guard !blockedByPrior else { throw KernelError.inFlight }
-            var contexts: [String: (KernelRemoteLocalEvidence, String)] = [:]
+            var contexts: [String: (KernelRemoteLocalEvidence, String, KernelNamespaceBaselineProof?)] = [:]
             for (old, new) in zip(receipt.before, receipt.after) {
                 guard let proof = proofs[old.native_id], proof.domainID == domainID,
                       [proof.rootIdentity, proof.generation].allSatisfy(KernelEncoding.validToken),
@@ -192,7 +189,7 @@ extension SyncKernelStore {
                     let expectedPath = [parent.record.observation.path, (new.observation.path as NSString).lastPathComponent].filter { !$0.isEmpty }.joined(separator: "/")
                     guard new.observation.path == expectedPath else { throw KernelError.conflict }
                 }
-                contexts[old.native_id] = (proof, parent.record.native_id)
+                contexts[old.native_id] = (proof, parent.record.native_id, current.namespaceBase)
                 // A directory event must cover the complete known ledger
                 // subtree; a partial event may not move children silently.
                 if old.observation.kind == "directory", old.observation.path != new.observation.path {
@@ -217,7 +214,7 @@ extension SyncKernelStore {
             let previous = Dictionary(uniqueKeysWithValues: receipt.before.map { ($0.native_id, $0) })
             var operations: [String] = []
             for new in ordered {
-                guard let (proof, parentID) = contexts[new.native_id], let old = previous[new.native_id] else { throw KernelError.invalidInput }
+                guard let (proof, parentID, namespaceBase) = contexts[new.native_id], let old = previous[new.native_id] else { throw KernelError.invalidInput }
                 let id = "remote-" + KernelEncoding.hash(Data((client + "\0" + String(receipt.sequence) + "\0" + new.id).utf8))
                 let op = KernelOperation(id: id, objectID: new.native_id, generation: "remote:" + new.revision,
                     action: .publishRemoteChange, parentID: parentID, name: (new.observation.path as NSString).lastPathComponent,
@@ -234,7 +231,7 @@ extension SyncKernelStore {
                 try recordCommitAndEnqueueProjection(evidence)
                 try db.execute("INSERT INTO remote_publications VALUES(?,?,?,?)", [.text(id), .text(client), .integer(receipt.sequence), .text(try KernelEncoding.encode(proof))])
                 if let body = proof.protectedPayloadID, let payload = try nativePayload(body) { try retainCapture(payload.captureID, operation: id) }
-                try saveObjectVersion(.init(record: new, parentID: parentID, localGeneration: proof.generation, operationID: id))
+                try saveObjectVersion(.init(record: new, parentID: parentID, localGeneration: proof.generation, operationID: id, namespaceBase: namespaceBase))
                 if new.observation.kind == "directory" { try registerConfirmedParent(objectID: new.native_id, revision: new.revision) }
                 operations.append(id)
             }

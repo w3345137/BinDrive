@@ -85,23 +85,29 @@ extension NASKernelSession {
         committed(try await projectPending(operation))
     }
 
-    func drainDiscovery(root: URL, committed: @Sendable (RemoteDriveItem) -> Void) async throws {
+    @discardableResult
+    func drainDiscovery(root: URL, committed: @Sendable (RemoteDriveItem) -> Void) async throws -> Bool {
         var stage = "enter"
         do {
             stage = "guard"
-            guard let namespace, let index = discoveryIndex else { return }
+            guard let namespace, let index = discoveryIndex else { return false }
             try Task.checkCancellation(); guard mayRun() else { throw CancellationError() }
             stage = "health"
-            let health = try await client.health(scopeID: profile.scope, clientID: profile.clientID, expectedServiceID: profile.serviceID)
-            guard health.writeEnabled, Set(["directory-discovery", "remote-only-baseline-v1"]).isSubset(of: Set(health.capabilities)) else { throw NASServiceError.retry }
+            let health = try await cachedHealth(maxAge: 15)
+            guard health.writeEnabled, Set(["directory-discovery", "remote-only-baseline-v1"]).isSubset(of: Set(health.capabilities)) else {
+                invalidateHealthCache()
+                throw NASServiceError.retry
+            }
             stage = "receive"
-            _ = try await NASDirectoryDiscoveryReceiver.receiveNext(scope: profile.scope, client: profile.clientID, limit: 32, ledger: ledger, transport: client)
+            let receivedCount = try await NASDirectoryDiscoveryReceiver.receiveNext(scope: profile.scope, client: profile.clientID, limit: 32, ledger: ledger, transport: client)
+            var didWork = receivedCount > 0
             var failure: (stage: String, error: Error)?
             stage = "imports"
             var recovery = try await ledger.pendingDiscoveryImports(clientID: profile.clientID, afterSequence: discoveryRecoveryCursor, limit: 4)
             if recovery.isEmpty, discoveryRecoveryCursor > 0 {
                 recovery = try await ledger.pendingDiscoveryImports(clientID: profile.clientID, limit: 4)
             }
+            if !recovery.isEmpty { didWork = true }
             discoveryRecoveryCursor = recovery.last?.evidence.eventSequence ?? 0
             for intent in recovery {
                 do { try await resumeDiscoveryImport(intent, root: root, committed: committed) }
@@ -113,6 +119,7 @@ extension NASKernelSession {
             // this pass so the supervisor doesn't announce a false recovery.
             var events = try await ledger.pendingDiscoveryChanges(clientID: profile.clientID,
                 afterSequence: discoveryScanCursor, limit: 8, wrapAround: true)
+            if !events.isEmpty { didWork = true }
             let now = ProcessInfo.processInfo.systemUptime
             if now >= nextDiscoveryWitnessScan, let first = events.first,
                discoveryScanCursor == 0 || first.sequence <= discoveryScanCursor {
@@ -244,7 +251,9 @@ extension NASKernelSession {
                 throw failure.error
             }
             await pruneSettledDiscoveryHistoryIfDue()
+            return didWork
         } catch {
+            invalidateHealthCache()
             let failure = error as NSError
             Self.baselineLog.error("discovery stage=\(stage, privacy: .public) domain=\(failure.domain, privacy: .public) code=\(failure.code) cancelled=\(Task.isCancelled)")
             throw error

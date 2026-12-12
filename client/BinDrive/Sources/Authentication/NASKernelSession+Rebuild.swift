@@ -282,7 +282,7 @@ extension NASKernelSession {
     func drainReservedRebuildBaselines(root: URL,
         prepare: (@Sendable (RemoteDriveItem) async throws -> Void)? = nil,
         committed: @Sendable (RemoteDriveItem) -> Void = { _ in }) async throws {
-        guard let namespace, let plan = namespace.importPlan else { return }
+        guard Date() >= baselineConnectionRetryAt, let namespace, let plan = namespace.importPlan else { return }
         let context = RebuildCatalogContext(epoch: namespace.epoch, sourceSHA256: plan.sourceSHA256)
         guard try await catalog.rebuildCatalogContext() == context else { throw KernelError.wrongScope }
         let candidates = try await catalog.reservedRebuildItemsNeedingBaseline(context: context, afterID: rebuildBaselineCursor, limit: 16)
@@ -307,6 +307,7 @@ extension NASKernelSession {
                           state.remoteID == version.record.id, state.item.eTag == version.record.revision { continue }
                 else if let prepare { try await prepare(item) }
                 else { _ = try await prepareNamespaceObject(nativeID: item.id, root: root) }
+                baselineConnectionDelay = 0
                 rebuildBaselinePreparedCount += 1
                 if rebuildBaselinePreparedCount <= 8 || rebuildBaselinePreparedCount.isMultiple(of: 100) {
                     Self.baselineLog.notice("Prepared reserved remote baseline count=\(self.rebuildBaselinePreparedCount)")
@@ -316,6 +317,12 @@ extension NASKernelSession {
                 // A stale NAS version, contention or transport failure never
                 // becomes an automatic claim. Back off this item so other
                 // genuine callbacks continue to receive service.
+                if LocalUploadTransport.isConnectionFailure(error) {
+                    baselineConnectionDelay = min(300, max(5, baselineConnectionDelay * 2))
+                    baselineConnectionRetryAt = Date().addingTimeInterval(baselineConnectionDelay)
+                    Self.baselineLog.notice("Reserved baseline network retry deferred for \(self.baselineConnectionDelay)s")
+                    return
+                }
                 rebuildBaselineRetryAfter[item.id] = Date().addingTimeInterval(60)
                 rebuildBaselineDeferredCount += 1
                 if rebuildBaselineDeferredCount <= 8 || rebuildBaselineDeferredCount.isMultiple(of: 100) {

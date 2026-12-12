@@ -38,11 +38,16 @@ public struct SyncWriterFence: Sendable {
     public static func production() throws -> SyncWriterFence { .init(directory: try BinDrivePaths.localUploadDirectoryURL()) }
 
     public func acquire(_ mode: SyncWriterMode) throws -> SyncWriterPermit {
-        guard mode != .quiescing else { throw SyncWriterFenceError.wrongOwner }
+        let permit = try acquireCurrent()
+        guard permit.state.mode == mode else { throw SyncWriterFenceError.wrongOwner }
+        return permit
+    }
+    /// Read the active engine and lease its epoch in one shared lock.
+    public func acquireCurrent() throws -> SyncWriterPermit {
         let fd = try openLocked(LOCK_SH)
         do {
             let state = try read(fd)
-            guard state.mode == mode else { throw SyncWriterFenceError.wrongOwner }
+            guard state.mode != .quiescing else { throw SyncWriterFenceError.wrongOwner }
             return SyncWriterPermit(fd, state: state)
         } catch { Darwin.close(fd); throw error }
     }

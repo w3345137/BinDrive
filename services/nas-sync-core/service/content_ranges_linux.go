@@ -183,7 +183,15 @@ func (h *Handler) serveContentRange(w http.ResponseWriter, r *http.Request, q ob
 		http.Error(w, "invalid priority", 400)
 		return
 	}
+	preview := r.Header.Get("X-Bindrive-Read-Mode") == "media-preview"
+	if preview {
+		if _, ok := h.reader(r, r.Header.Get("X-Bindrive-Client")); !ok || priority != "foreground" {
+			http.Error(w, "preview requires a foreground reader", http.StatusForbidden)
+			return
+		}
+	}
 	h.rangeOnce.Do(func() {
+		h.previewRanges = make(chan struct{}, 2)
 		h.foregroundRanges = make(chan struct{}, 1)
 		h.foregroundSmallRanges = make(chan struct{}, 1)
 		h.backgroundRanges = make(chan struct{}, 2)
@@ -194,6 +202,9 @@ func (h *Handler) serveContentRange(w http.ResponseWriter, r *http.Request, q ob
 		if object.Observation.Size <= 1<<20 {
 			slots = h.foregroundSmallRanges
 		}
+	}
+	if preview {
+		slots = h.previewRanges
 	}
 	waitBudget := 2 * time.Second
 	// A foreground waiter must survive one chunk transmission to retain its
@@ -213,33 +224,42 @@ func (h *Handler) serveContentRange(w http.ResponseWriter, r *http.Request, q ob
 		http.Error(w, "content busy", 503)
 		return
 	}
-	key := q.Client + ":" + q.Object + ":" + q.Revision
-	entry, release, err := h.contentSnapshots.acquire(r.Context(), key, object.Observation.Size, priority == "foreground", func() (*os.File, ledger.ObjectRecord, error) {
-		return h.Objects.SnapshotObject(r.Context(), q.Client, q.Object, q.Revision)
-	})
-	if err != nil {
-		if err == errContentBusy {
-			w.Header().Set("Retry-After", "2")
-			http.Error(w, "snapshot cache busy", 503)
-		} else {
+	var body []byte
+	if preview {
+		body, err = h.Objects.PreviewRange(r.Context(), object, start, end)
+		if err != nil {
 			respondError(w, err)
+			return
 		}
-		return
-	}
-	defer release()
-	// Every chunk is still bound to the live object revision, even on cache hits.
-	current, err := h.Objects.Object(r.Context(), q.Client, q.Object)
-	if err != nil || current != entry.record || current != object {
-		respondError(w, ledger.ErrConflict)
-		return
-	}
-	body := make([]byte, end-start+1)
-	if _, err = io.ReadFull(io.NewSectionReader(entry.file, start, int64(len(body))), body); err != nil {
-		respondError(w, ledger.ErrUncertain)
-		return
+	} else {
+		key := q.Client + ":" + q.Object + ":" + q.Revision
+		entry, release, err := h.contentSnapshots.acquire(r.Context(), key, object.Observation.Size, priority == "foreground", func() (*os.File, ledger.ObjectRecord, error) {
+			return h.Objects.SnapshotObject(r.Context(), q.Client, q.Object, q.Revision)
+		})
+		if err != nil {
+			if err == errContentBusy {
+				w.Header().Set("Retry-After", "2")
+				http.Error(w, "snapshot cache busy", 503)
+			} else {
+				respondError(w, err)
+			}
+			return
+		}
+		defer release()
+		// Every chunk is still bound to the live object revision, even on cache hits.
+		current, err := h.Objects.Object(r.Context(), q.Client, q.Object)
+		if err != nil || current != entry.record || current != object {
+			respondError(w, ledger.ErrConflict)
+			return
+		}
+		body = make([]byte, end-start+1)
+		if _, err = io.ReadFull(io.NewSectionReader(entry.file, start, int64(len(body))), body); err != nil {
+			respondError(w, ledger.ErrUncertain)
+			return
+		}
 	}
 	digest := sha256.Sum256(body)
-	encoded, err := json.Marshal(entry.record)
+	encoded, err := json.Marshal(object)
 	if err != nil {
 		respondError(w, err)
 		return

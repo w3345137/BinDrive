@@ -10,6 +10,17 @@ final class SyncWriterFenceTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
     }
     override func tearDownWithError() throws { try FileManager.default.removeItem(at: root) }
+    func testCurrentWriterLeasesTheSelectedEpochAndBlocksWhileQuiescing() throws {
+        let previous = try fence.state()
+        var current: SyncWriterPermit? = try fence.acquireCurrent()
+        XCTAssertEqual(current?.state, previous)
+        XCTAssertThrowsError(try fence.transition(from: previous, to: .quiescing))
+        current = nil
+        let idle = try fence.transition(from: previous, to: .quiescing)
+        XCTAssertThrowsError(try fence.acquireCurrent())
+        let active = try fence.transition(from: idle, to: .kernel)
+        XCTAssertEqual(try fence.acquireCurrent().state, active)
+    }
     func testTransitionWaitsForAllNestedWritersAndRejectsStaleEpoch() throws {
         let old = try fence.state()
         var first: SyncWriterPermit? = try fence.acquire(.legacy)

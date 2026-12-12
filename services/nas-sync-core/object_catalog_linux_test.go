@@ -533,3 +533,146 @@ func TestAbsentObjectOperationReplayAndLateSenderCommitOnlyOnce(t *testing.T) {
 		t.Fatal("same operation accepted a different request", err)
 	}
 }
+
+func TestRestartBeforeJournalReusesIndependentProtection(t *testing.T) {
+	c, root, stage := objectFixture(t)
+	ctx := context.Background()
+	if e := os.WriteFile(filepath.Join(root, "a"), []byte("old"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	parent := importObject(t, c, "", "root", "")
+	f := importObject(t, c, "a", "file", parent.ID)
+	op := mutation(f, "removal", "delete", "", "", "")
+	one, e := c.prepareWork(ctx, op, nil)
+	if e != nil || len(one.Protected) != 1 {
+		t.Fatal(e)
+	}
+	two, e := c.prepareWork(ctx, op, nil)
+	if e != nil || len(two.Protected) != 1 || one.Protected[0] != two.Protected[0] {
+		t.Fatal("protected body was not reused", e)
+	}
+	raw, e := os.ReadFile(filepath.Join(stage, one.Protected[0].Name))
+	if e != nil || string(raw) != "old" {
+		t.Fatal(e)
+	}
+}
+
+func TestPublicationRejectsExternalEditDuringLockReentry(t *testing.T) {
+	c, root, _ := objectFixture(t)
+	file := filepath.Join(root, "a")
+	if e := os.WriteFile(file, []byte("old"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	_, e := c.observePublication(context.Background(), "a", func(read func() error) error {
+		if e := read(); e != nil {
+			return e
+		}
+		return os.WriteFile(file, []byte("changed"), 0600)
+	})
+	if !errors.Is(e, ErrConflict) {
+		t.Fatalf("external change accepted: %v", e)
+	}
+}
+
+func TestDirectoryMovePublishesUnicodeDescendantsInSameFeed(t *testing.T) {
+	c, root, _ := objectFixture(t)
+	ctx := context.Background()
+	if e := os.Mkdir(filepath.Join(root, "Straße"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(filepath.Join(root, "Straße/文档"), []byte("body"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	r := importObject(t, c, "", "root", "")
+	d := importObject(t, c, "Straße", "dir", r.ID)
+	f := importObject(t, c, "Straße/文档", "file", d.ID)
+	if e := c.EnableObjectFeed(ctx); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := c.Apply(ctx, mutation(d, "move", "move", r.ID, "新目录", ""), nil); e != nil {
+		t.Fatal(e)
+	}
+	head, e := c.ObjectFeedHead(ctx, "mac")
+	if e != nil {
+		t.Fatal(e)
+	}
+	changes, e := c.ObjectFeedPage(ctx, "mac", ObjectFeedRequest{Epoch: head.Epoch, Through: head.Through, Limit: 8}, true)
+	if e != nil || len(changes.Rows) != 2 {
+		t.Fatal(e, changes)
+	}
+	child, e := c.Object(ctx, "mac", f.ID)
+	if e != nil || child.Observation.Path != "新目录/文档" || child.Revision != f.Revision {
+		t.Fatal(child, e)
+	}
+	var key string
+	if e = c.db.QueryRow("select path_key from objects where id=?", f.ID).Scan(&key); e != nil || key != pathKey("新目录/文档") {
+		t.Fatal(key, e)
+	}
+}
+
+// A real prepared move, with a deterministic pause inside its hash window.
+// Even with the old name evacuated, another object can commit before resume.
+func TestPreparedLargeMoveAdmitsSiblingAndSurvivesLostAdmission(t *testing.T) {
+	c, root, stage := objectFixture(t)
+	c.max = 32 << 20
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	data := bytes.Repeat([]byte("a"), 16<<20)
+	if err := os.WriteFile(filepath.Join(root, "big"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := importObject(t, c, "", "root", "")
+	f := importObject(t, c, "big", "large", p.ID)
+	op := mutation(f, "large-move", "move", p.ID, "after", "")
+	w, err := c.prepareWork(ctx, op, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, _ := objectDigest(op)
+	payload, _ := json.Marshal(w)
+	if _, err = c.db.Exec("INSERT INTO mutations VALUES(?,?,?,?,'prepared',?,NULL)", op.Client, op.Operation, op.ObjectID, digest, string(payload)); err != nil {
+		t.Fatal(err)
+	}
+	sibling := ObjectMutation{Scope: "scope", Client: "mac", Operation: "small-create", Action: "create-file", NativeID: "small", ObjectID: objectID("scope", "mac", "small"), Parent: p.ID, Name: "small", SHA256: hashBody("ok"), Size: 2}
+	fence, err := c.lockContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	progressed := false
+	_, err = c.finishWorkYielding(ctx, w, func(task func() error) error {
+		fence.Close()
+		if _, e := os.Stat(filepath.Join(stage, w.OldName)); e == nil {
+			start := time.Now()
+			if _, e = c.Apply(ctx, sibling, bytes.NewBufferString("ok")); e != nil {
+				t.Fatal(e)
+			}
+			t.Log("small file committed during retained-body verification", time.Since(start))
+			progressed = true
+			if e = task(); e != nil {
+				t.Fatal(e)
+			}
+			return context.DeadlineExceeded
+		}
+		e := task()
+		fence, err = c.lockContext(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	})
+	fence.Close()
+	if !progressed || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(progressed, err)
+	}
+	status, err := c.MutationStatus(ctx, op)
+	if err != nil || status.State != "prepared" {
+		t.Fatal(status.State, err)
+	}
+	got, err := c.Apply(ctx, op, nil)
+	if err != nil || got.Object.ID != f.ID || got.Object.Observation.SHA256 != f.Observation.SHA256 {
+		t.Fatal(err)
+	}
+	if names, e := os.ReadDir(root); e != nil || len(names) != 2 || names[0].Name() != "after" || names[1].Name() != "small" {
+		t.Fatal(names, e)
+	}
+}

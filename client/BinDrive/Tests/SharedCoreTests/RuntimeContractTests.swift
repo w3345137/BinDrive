@@ -2,7 +2,7 @@ import XCTest
 @testable import BinDriveCore
 
 final class RuntimeContractTests: XCTestCase {
-    func testTailscaleRuntimeDecodesIndependentSMBProxy() throws {
+    func testTunnelRuntimeDecodesIndependentSMBProxy() throws {
         let data = Data(#"""
         {
           "schema": 2,
@@ -15,13 +15,13 @@ final class RuntimeContractTests: XCTestCase {
           "updated_at": "2026-08-23T00:00:00Z"
         }
         """#.utf8)
-        let runtime = try JSONDecoder().decode(BinDriveTailscaleRuntime.self, from: data)
+        let runtime = try JSONDecoder().decode(BinDriveTunnelRuntime.self, from: data)
         XCTAssertEqual(runtime.remoteBaseURL?.absoluteString, "https://127.0.0.1:41001")
         XCTAssertEqual(runtime.smbProxyAddress, "127.0.0.1:41002")
         XCTAssertEqual(runtime.smbTarget, "nas.example.ts.net:445")
     }
 
-    func testTailscaleRuntimeKeepsLegacySchemaCompatible() throws {
+    func testTunnelRuntimeKeepsLegacySchemaCompatible() throws {
         let data = Data(#"""
         {
           "schema": 1,
@@ -31,12 +31,12 @@ final class RuntimeContractTests: XCTestCase {
           "updated_at": "2026-08-23T00:00:00Z"
         }
         """#.utf8)
-        let runtime = try JSONDecoder().decode(BinDriveTailscaleRuntime.self, from: data)
+        let runtime = try JSONDecoder().decode(BinDriveTunnelRuntime.self, from: data)
         XCTAssertNil(runtime.smbProxyAddress)
         XCTAssertNil(runtime.smbTarget)
     }
 
-    func testTailscaleMonitorChecksProcessBeforeAcceptingAStaleReadySnapshot() throws {
+    func testTunnelMonitorChecksProcessBeforeAcceptingAStaleReadySnapshot() throws {
         let projectDirectory = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -45,27 +45,27 @@ final class RuntimeContractTests: XCTestCase {
             contentsOf: projectDirectory.appendingPathComponent("Sources/MenuBarApp/NASAppModel+RemoteAccess.swift"),
             encoding: .utf8
         )
-        let monitor = try XCTUnwrap(source.range(of: "func monitorTailscaleRuntime()"))
+        let monitor = try XCTUnwrap(source.range(of: "func monitorTunnelRuntime()"))
         // Build 382 replaced the single guard with a liveness branch inside the
         // loop. The invariant is unchanged: a stale ready snapshot is only read
         // after the helper process was confirmed alive.
         let liveness = try XCTUnwrap(source.range(
-            of: "self.tailscaleHelperProcess?.isRunning != true",
+            of: "self.tunnelHelperProcess?.isRunning != true",
             range: monitor.lowerBound..<source.endIndex
         ))
         let runtimeLoad = try XCTUnwrap(source.range(
-            of: "BinDriveTailscaleRuntimeStore.load()",
+            of: "BinDriveTunnelRuntimeStore.load()",
             range: monitor.lowerBound..<source.endIndex
         ))
         XCTAssertLessThan(liveness.lowerBound, runtimeLoad.lowerBound)
-        XCTAssertTrue(source.contains("self.scheduleTailscaleRestart()"))
+        XCTAssertTrue(source.contains("self.scheduleTunnelRestart()"))
         XCTAssertTrue(source.contains("environment.removeValue(forKey: key)"))
         XCTAssertTrue(source.contains("environment[\"NO_PROXY\"] = \"*\""))
         XCTAssertFalse(source.contains("http://127.0.0.1:7897"))
         XCTAssertTrue(source.contains("runtime.connectionSummary"))
-        // The restart budget moved into TailscaleRecoveryPolicy with Build 382;
+        // The restart budget moved into RemoteTunnelRecoveryPolicy with Build 382;
         // the call site still has to ask that policy before every restart.
-        XCTAssertTrue(source.contains("tailscaleRecovery.reserveRestart(now:"))
+        XCTAssertTrue(source.contains("tunnelRecovery.reserveRestart(now:"))
     }
 
     func testFinderOpenKeepsSecurityScopeAliveForAsynchronousHandoff() throws {

@@ -6,7 +6,10 @@ public struct KernelObjectVersion: Codable, Equatable, Sendable {
     public let parentID: String?
     public let localGeneration: String
     public let operationID: String?
-    public init(record: NASObjectRecord, parentID: String?, localGeneration: String, operationID: String?) {
+    public let namespaceBase: KernelNamespaceBaselineProof?
+    public init(record: NASObjectRecord, parentID: String?, localGeneration: String, operationID: String?,
+                namespaceBase: KernelNamespaceBaselineProof? = nil) {
+        self.namespaceBase = namespaceBase
         self.record = record; self.parentID = parentID; self.localGeneration = localGeneration; self.operationID = operationID
     }
 }
@@ -82,6 +85,40 @@ extension SyncKernelStore {
             }
         }
     }
+    /// Resolve the original Finder create and today's head in one read snapshot.
+    /// A row with pending work or conflicting ownership must never imply absence.
+    public func publishedDirectoryCreation(requestID: String, objectID: String, resumingOriginal: Bool = false) throws -> NASObjectRecord? {
+        let alias = "creation-request:" + requestID + ":directory"
+        let observed = "rebuild-native-callback:" + KernelEncoding.hash(Data(requestID.utf8))
+        let rows = try db.rows("""
+            SELECT a.operation_id, x.current_operation, c.object_id, r.payload, h.state,
+                   b.delivered, v.payload, observed.operation_id, c.state
+              FROM (SELECT 1)
+              LEFT JOIN aliases a ON a.request_id=?
+              LEFT JOIN objects x ON x.id=?
+              LEFT JOIN operations c ON c.id=a.operation_id AND c.action='createDirectory'
+              LEFT JOIN object_receipts r ON r.operation_id=c.id
+              LEFT JOIN operations h ON h.id=x.current_operation
+              LEFT JOIN outbox b ON b.operation_id=h.id
+              LEFT JOIN object_versions v ON v.object_id=x.id
+              LEFT JOIN aliases observed ON observed.request_id=?
+            """, [.text(alias), .text(objectID), .text(observed)])
+        guard let row = rows.first else { throw KernelError.notReady }
+        if row[0] == nil && row[1] == nil && row[7] == nil { return nil }
+        // An ordinary callback can resume its own unfinished create through the normal executor.
+        if resumingOriginal, let original = row[0], row[1] == original, row[2] == objectID,
+           row[7] == nil, row[8] != "committed" || row[5] != "1" { return nil }
+        guard let original = row[0], row[2] == objectID, let receiptJSON = row[3],
+              row[4] == "committed", row[5] == "1", let versionJSON = row[6],
+              row[7] == nil || row[7] == original else { throw KernelError.notReady }
+        let receipt = try JSONDecoder().decode(NASObjectMutationReceipt.self, from: Data(receiptJSON.utf8))
+        let head = try JSONDecoder().decode(KernelObjectVersion.self, from: Data(versionJSON.utf8)).record
+        guard receipt.operation == original, !receipt.object.deleted, receipt.object.native_id == objectID,
+              head.native_id == objectID, head.id == receipt.object.id, head.observation.kind == "directory"
+        else { throw KernelError.unverifiedReceipt }
+        return head
+    }
+
     public func objectVersion(_ nativeID: String) throws -> KernelObjectVersion? {
         guard let raw = try db.scalar("SELECT payload FROM object_versions WHERE object_id=?", [.text(nativeID)]) else { return nil }
         return try JSONDecoder().decode(KernelObjectVersion.self, from: Data(raw.utf8))
@@ -173,7 +210,7 @@ extension SyncKernelStore {
             }
             if let existing = try db.scalar("SELECT id FROM operations WHERE work_digest=?", [.text(try operation.workDigest())]) {
                 guard let bound = try boundObjectMutation(operationID: existing), bound.client == clientID,
-                      try publicationContext(operationID: existing) == context else { throw KernelError.conflict }
+                      try publicationContext(operationID: existing)?.acceptsRetry(context) == true else { throw KernelError.conflict }
                 let id = try enqueueInTransaction(operation, requestAlias: requestAlias, expectedCurrentOperationID: expectedCurrentOperationID)
                 try attachObjectPayload(payload?.id, operationID: id); return id
             }
@@ -389,12 +426,12 @@ extension SyncKernelStore {
                 try receipt.validateDirectoryDeletion(for: request, prior: [prior.record] + descendants.map(\.record))
             }
             try saveObjectVersion(.init(record: receipt.object, parentID: lease.operation.parentID,
-                localGeneration: lease.operation.generation, operationID: lease.operation.id))
+                localGeneration: lease.operation.generation, operationID: lease.operation.id, namespaceBase: prior?.namespaceBase))
             for child in descendants {
                 let record = request.action == "delete" ? child.record.relocating(path: child.record.observation.path, revision: receipt.object.revision, deleted: true) :
                     child.record.relocating(path: receipt.object.observation.path + child.record.observation.path.dropFirst(prior!.record.observation.path.count))
                 try saveObjectVersion(.init(record: record, parentID: child.parentID, localGeneration: child.localGeneration,
-                    operationID: request.action == "delete" ? lease.operation.id : child.operationID))
+                    operationID: request.action == "delete" ? lease.operation.id : child.operationID, namespaceBase: child.namespaceBase))
                 if record.deleted { try invalidateParent(objectID: record.native_id) }
             }
             try db.execute("INSERT INTO object_receipts VALUES(?,?)", [.text(lease.operation.id), .text(try KernelEncoding.encode(receipt))])

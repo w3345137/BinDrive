@@ -1,14 +1,21 @@
-BinDrive Mac 免费使用许可（2026-09-26）
+MIT License
 
-Copyright © 2026 WorkBuddy. All rights reserved.
+Copyright (c) 2026 BinDrive Contributors
 
-官方 Mac 版本可免费用于个人或商业用途，无试用期限、无需授权码。
-允许分享官网链接，以及原样再分发未经修改的官方安装包；须保留应用、
-本许可及第三方许可声明，不得暗示获得了官方代理或背书。
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
 
-BinDrive 自有代码不开源。本许可不授予源代码、商标或修改后产品的分发权。
-第三方组件不受上述自有代码限制，其权利义务以随包提供的各自许可为准。
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
 
-软件按现状提供。请自行为重要数据保留独立备份；第三方服务、网络、
-设备及操作系统的变化可能影响可用性。法定权利不因本许可减少。
-本许可适用于本次发布的免费 Mac 版本；iPhone App 以 App Store 条款为准。
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

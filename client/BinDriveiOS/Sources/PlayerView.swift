@@ -40,7 +40,10 @@ struct PlayerView: View {
 
     private var itemObservation: NSKeyValueObservation?
     private var controlObservation: NSKeyValueObservation?
+    private var startupBufferObservation: NSKeyValueObservation?
     private var timeObserver: Any?
+    private var isRemoteStream = false
+    private let startupBufferSeconds = 2.5
 
     func start(url: URL) {
         stop()
@@ -56,17 +59,27 @@ struct PlayerView: View {
             return
         }
 
+        isRemoteStream = url.scheme == "http" || url.scheme == "https"
         let assetItem = AVPlayerItem(asset: AVURLAsset(url: url))
+        if isRemoteStream {
+            assetItem.preferredForwardBufferDuration = startupBufferSeconds
+        }
         let instance = AVPlayer(playerItem: assetItem)
         player = instance
+        if isRemoteStream {
+            startupBufferObservation = assetItem.observe(\.loadedTimeRanges, options: [.new]) { [weak self] item, _ in
+                DispatchQueue.main.async { [weak self] in self?.startIfBuffered(item) }
+            }
+        }
         itemObservation = assetItem.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.player?.currentItem === item else { return }
                 switch item.status {
                 case .readyToPlay:
                     self.loading = false
                     let seconds = item.duration.seconds
                     self.duration = seconds.isFinite && seconds > 0 ? seconds : 0
+                    self.startIfBuffered(item)
                 case .failed:
                     self.loading = false
                     self.error = item.error?.localizedDescription ?? "此文件的音视频编码可能不受系统播放器支持。"
@@ -76,9 +89,11 @@ struct PlayerView: View {
         }
         controlObservation = instance.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] player, _ in
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.player === player else { return }
                 self.playing = player.timeControlStatus == .playing
                 self.loading = player.timeControlStatus == .waitingToPlayAtSpecifiedRate && self.error == nil
+                if self.playing { self.startupBufferObservation = nil }
+                else if let item = player.currentItem { self.startIfBuffered(item) }
             }
         }
         timeObserver = instance.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] time in
@@ -95,7 +110,21 @@ struct PlayerView: View {
         instance.play()
     }
 
+    private func startIfBuffered(_ item: AVPlayerItem) {
+        guard startupBufferObservation != nil, let player, player.currentItem === item,
+              item.status == .readyToPlay, player.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return }
+        let position = item.currentTime()
+        let buffered = item.loadedTimeRanges.map(\.timeRangeValue).contains { range in
+            CMTimeRangeContainsTime(range, time: position) && (range.end - position).seconds >= startupBufferSeconds
+        }
+        if buffered {
+            startupBufferObservation = nil
+            player.playImmediately(atRate: 1)
+        }
+    }
+
     func stop() {
+        startupBufferObservation = nil
         itemObservation = nil
         controlObservation = nil
         if let player, let timeObserver { player.removeTimeObserver(timeObserver) }
@@ -115,7 +144,9 @@ struct PlayerView: View {
     func seek(to seconds: Double) {
         guard let player, duration > 0 else { return }
         let target = max(0, min(duration, seconds))
-        player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        player.currentItem?.cancelPendingSeeks()
+        let tolerance = isRemoteStream ? CMTime(seconds: 0.5, preferredTimescale: 600) : .zero
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: tolerance, toleranceAfter: tolerance)
         elapsed = target
     }
 

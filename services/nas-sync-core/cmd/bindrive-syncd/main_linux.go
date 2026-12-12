@@ -28,26 +28,27 @@ import (
 )
 
 type config struct {
-	SandboxInternalRoot string                  `json:"sandbox_internal_root,omitempty"`
-	SandboxUID          uint32                  `json:"sandbox_uid,omitempty"`
-	SandboxGID          uint32                  `json:"sandbox_gid,omitempty"`
-	DirectoryDiscovery  string                  `json:"directory_discovery,omitempty"`
-	ObjectCatalog       string                  `json:"object_catalog,omitempty"`
-	ServiceID           string                  `json:"service_id"`
-	WriteEnabled        bool                    `json:"write_enabled"`
-	Listen              string                  `json:"listen"`
-	Scope               string                  `json:"scope"`
-	Ledger              string                  `json:"ledger"`
-	Stage               string                  `json:"stage"`
-	Parents             map[string]parentConfig `json:"parents"`
-	ParentRegistry      string                  `json:"parent_registry"`
-	ShareRoot           parentConfig            `json:"share_root"`
-	Clients             map[string]string       `json:"clients"`
-	Certificate         string                  `json:"certificate"`
-	Key                 string                  `json:"key"`
-	ClientCA            string                  `json:"client_ca"`
-	MaxBytes            int64                   `json:"max_bytes"`
-	Concurrency         int                     `json:"concurrency"`
+	SandboxInternalRoot string                         `json:"sandbox_internal_root,omitempty"`
+	SandboxUID          uint32                         `json:"sandbox_uid,omitempty"`
+	SandboxGID          uint32                         `json:"sandbox_gid,omitempty"`
+	DirectoryDiscovery  string                         `json:"directory_discovery,omitempty"`
+	ObjectCatalog       string                         `json:"object_catalog,omitempty"`
+	ServiceID           string                         `json:"service_id"`
+	WriteEnabled        bool                           `json:"write_enabled"`
+	Listen              string                         `json:"listen"`
+	Scope               string                         `json:"scope"`
+	Ledger              string                         `json:"ledger"`
+	Stage               string                         `json:"stage"`
+	Parents             map[string]parentConfig        `json:"parents"`
+	ParentRegistry      string                         `json:"parent_registry"`
+	ShareRoot           parentConfig                   `json:"share_root"`
+	Readers             map[string]service.ReaderGrant `json:"readers,omitempty"`
+	Clients             map[string]string              `json:"clients"`
+	Certificate         string                         `json:"certificate"`
+	Key                 string                         `json:"key"`
+	ClientCA            string                         `json:"client_ca"`
+	MaxBytes            int64                          `json:"max_bytes"`
+	Concurrency         int                            `json:"concurrency"`
 }
 
 // These are explicitly provisioned identities, not automatically inferred
@@ -337,7 +338,7 @@ func runContext(ctx context.Context, c config) error {
 		}
 		return nil
 	}
-	h := &service.Handler{Discovery: discovery, Objects: objects, Ledger: l, Stage: stage, Parents: parents, Resolver: resolver, ClientCertificates: c.Clients, MaxBytes: c.MaxBytes, Slots: make(chan struct{}, c.Concurrency), ServiceID: c.ServiceID, ReadOnly: !c.WriteEnabled, ValidateRoot: rootHealth}
+	h := &service.Handler{Discovery: discovery, Objects: objects, Ledger: l, Stage: stage, Parents: parents, Resolver: resolver, ClientCertificates: c.Clients, Readers: c.Readers, MaxBytes: c.MaxBytes, Slots: make(chan struct{}, c.Concurrency), ServiceID: c.ServiceID, ReadOnly: !c.WriteEnabled, ValidateRoot: rootHealth}
 	guardedHandler := guardEpochHandler(stateEpoch, stateCheck, h)
 	srv := &http.Server{Addr: c.Listen, Handler: guardedHandler, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: pool, Certificates: []tls.Certificate{cert}}, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Minute, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
 	done := make(chan error, 1)

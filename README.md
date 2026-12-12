@@ -11,7 +11,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/platform-macOS%2014%2B%20%7C%20iOS-black?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Swift-6.0-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 6" />
-  <img src="https://img.shields.io/badge/Go-1.22%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go" />
+  <img src="https://img.shields.io/badge/Go-1.26.6%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go" />
   <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="License" />
 </p>
 
@@ -21,10 +21,19 @@
 
 ---
 
+## Build 959 更新
+
+- Finder 新建、改名、编辑和删除共用写入权限判断。普通同步运行索引投影、远端变更、目录发现和操作派发。迁移任务单独启用。
+- 同步账本保留处理迟到事件所需的版本证据。受阻请求按退避时间轮转，前一页的任务不会长期垄断队列。
+- 合并下载按实际交付结果记账。看板区分后台核对异常和文件传输失败。外网开关按进程实例回收连接状态。
+- NAS 移动文件时允许无关小文件提交。重新获取写锁超时后，原操作可用同一请求续接。保护副本按操作和版本复用。
+- iPhone 离线文件先写入独立路径，再原子发布索引。搜索保留可用来源的结果，时间机器命令超时后可重新刷新。
+- 源码版通过“查看源码更新”进入提交记录，不依赖私有安装包或 Sparkle 更新源。签名、服务配置和设备身份由使用者提供。
+
 ## 核心特性
 
 ### 1. 原生 Finder NAS 云盘（File Provider）
-- **随时秒开百万级目录**：采用本地 SQLite 目录索引 + 按需增量校准，Finder 浏览目录无需等待全量网络扫描。
+- **本地目录分页**：采用本地 SQLite 目录索引 + 按需增量校准，Finder 浏览目录无需等待全量网络扫描。
 - **三态文件与原生徽标**：清晰区分云端占位、本机已下载与同步/异常状态；右键即可「下载到本地（保留本地）」或「释放空间（物理驱逐为 dataless 占位）」。
 - **局域网直连 + 内嵌 Tailscale 组网**：支持局域网 HTTPS 直连与内嵌 `tsnet`（官方 `tailscale.com/tsnet`）公网加密穿透，无需系统 VPN 或修改系统路由，支持 TLS 证书固定（TOFU）。
 - **崩溃安全同步内核（SyncKernel）**：基于事务操作账本、不可变正文保护、现态收敛对账与幂等 Outbox 设计，防止弱网重传或并发编辑覆盖远端原件；后台自动回收历史保护缓存、裁剪已归档发现/基线记录，并提供 `--compact-databases` 离线压缩校验工具。
@@ -35,7 +44,7 @@
 - **输入法自动切换**：设置默认中文输入法，并为终端、IDE 等应用配置英文（ABC）例外列表，切窗自动校正。
 - **鼠标滚动优化**：仅接管物理鼠标滚轮（触控板保持原生），提供「轻快 / 顺滑 / 精准」三档预设、滑块微调与按应用例外规则。
 - **时间机器（Time Machine）**：页头一键开始/停止备份、实时展示复制进度/速度/剩余时间、查看完整历史备份时间点。
-- **全局搜索与剪贴板历史（`⌘Space`）**：毫秒级检索本机应用、本机文件与 NAS 全量目录；支持 `in 关键词` 正文搜索、本地 JSON 自定义搜索扩展，以及随窗展示的最近 20 条文本/图片剪贴板历史。
+- **全局搜索与剪贴板历史（`⌘Space`）**：检索本机应用、本机文件与 NAS 全量目录；支持 `in 关键词` 正文搜索、本地 JSON 自定义搜索扩展，以及随窗展示的最近 20 条文本/图片剪贴板历史。
 
 ---
 
@@ -105,57 +114,44 @@
 
 ## 环境要求与构建指南
 
-### 依赖环境
-- **macOS 14.0+**（Apple Silicon 或 Intel）
-- **Xcode 16+**（Swift 6.0）
-- **XcodeGen**（`brew install xcodegen`）
-- **Go 1.22+**（用于构建 `TailscaleHelper` 与 NAS 端 Go 服务）
+### macOS
 
-### 1. 生成 Xcode 工程并运行单元测试
-
-首次克隆后，请先根据需要调整 `client/BinDrive/project.yml` 中的 `DEVELOPMENT_TEAM`（将 `YOUR_TEAM_ID` 改为你自己的 Apple Developer Team ID，纯跑单元测试无需签名）：
+使用 Xcode、XcodeGen、Swift 6 和 Go 1.26.6 或匹配各模块 go.mod 的工具链。先构建嵌入式网络助手，再生成工程。以下测试使用临时数据，不要求签名或真实 NAS。
 
 ```bash
-# 生成 macOS Xcode 工程
+(cd client/TailscaleHelper && go build -mod=readonly -o ../BinDrive/Resources/bindrive-tsnet .)
 xcodegen generate --spec client/BinDrive/project.yml
+xcodebuild test -jobs 2 -project client/BinDrive/BinDrive.xcodeproj \
+  -scheme BinDriveTests -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO
+swift test -j 2 --package-path client/SyncKernel
+python3 -B -m unittest discover -s client/BinDrive/Tests -p 'test_*.py'
+```
 
-# 运行完整 macOS 单元测试（Core + Auth + MenuBarApp）
-xcodebuild -project client/BinDrive/BinDrive.xcodeproj \
-  -scheme BinDriveTests \
-  -configuration Debug \
-  -destination 'platform=macOS' \
-  CODE_SIGNING_ALLOWED=NO test
+签名使用前，替换工程配置和 BinDrivePaths.swift 中的 YOUR_TEAM_ID，并配置自己的 App Group、钥匙串和 File Provider 权限。请使用独立的测试域，不要用示例工程覆盖正在同步的安装。
 
-# 运行 SyncKernel Swift Package 测试
-(cd client/SyncKernel && swift test)
+### iOS
 
-# 运行 Go 组件测试
+```bash
+bash client/Bridge/scripts/build-ios.sh
+xcodegen generate --spec client/BinDriveiOS/project.yml
+```
+
+用 Xcode 打开 BinDriveMobile 工程，选择模拟器运行测试。基础工程不包含可选的 MobileVLCKit。真机配对需独立配置服务地址和设备凭据。
+
+### Go 与 NAS
+
+```bash
+(cd client/Bridge && go test ./...)
 (cd client/TailscaleHelper && go test ./...)
 (cd services/nas-indexer && go test ./...)
+(cd services/nas-sync-core && go test ./...)
 ```
 
-### 2. 编译内嵌 Tailscale 网络助手（可选，用于外网穿透）
+NAS 文件系统与并发恢复用例需要在 Linux 中执行。跨客户端用例需显式提供隔离测试环境。详情见 [NAS 协议与验证](services/nas-sync-core/README.md)。
 
-```bash
-cd client/TailscaleHelper
-go build -o ../BinDrive/Resources/bindrive-tsnet .
-```
+### 连接与数据保护
 
-### 3. 本地签名运行
-
-1. 在 `client/BinDrive/project.yml`、`client/BinDrive/Sources/SharedCore/BinDrivePaths.swift` 中将 `YOUR_TEAM_ID` 替换为你的 Apple Developer Team ID（File Provider 扩展与 App Group 需要有效的签名身份）。
-2. 重新执行 `xcodegen generate --spec client/BinDrive/project.yml`。
-3. 使用 Xcode 打开 `client/BinDrive/BinDrive.xcodeproj` 并运行 `BinDrive` Scheme，首次打开菜单栏即可通过向导填写 NAS 地址、账号与共享文件夹。
-
----
-
-## 隐私与安全设计
-
-- **零第三方云中转**：所有文件元数据与正文仅在你的 Mac、iPhone 与自有 Synology NAS 之间传输；源码中不包含任何硬编码凭据、私人服务器地址或遥测上报。
-- **TLS 证书固定（TOFU）**：首次连接 NAS 时固定服务器证书 SHA-256 指纹，证书变更时暂停同步并提示核对新指纹后再重新信任。
-- **最小权限边界**：辅助功能权限仅用于菜单栏图标管理与鼠标滚轮平滑；完全磁盘访问权限仅用于读取系统时间机器备份历史；剪贴板历史默认可独立开关并随时一键清空。
-
----
+优先使用可用的直连路径。网络受限时，组网可能使用加密中继并产生中继流量。公开源码使用通用组网配置。请勿将密钥、数据库、个人路径或真实上传正文提交到公开仓库。回退程序与恢复账本是两项独立操作，恢复旧账本前必须核实最新回执和未上传内容。
 
 ## 开源协议
 

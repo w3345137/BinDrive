@@ -6,13 +6,14 @@ struct OfflineView: View {
     @State private var navigation: [FileRoute] = []
 
     var body: some View {
+        let visible = model.visibleOffline
         NavigationStack(path: $navigation) {
             List {
-                if model.offline.isEmpty {
+                if visible.isEmpty {
                     ContentUnavailableView("暂无下载", systemImage: "arrow.down.circle",
                         description: Text("在「浏览」中点击文件即可下载到本机"))
                 }
-                ForEach(model.offline) { file in
+                ForEach(visible) { file in
                     Button {
                         if let route = model.openLocal(file) { navigation.append(route) }
                     } label: {
@@ -28,7 +29,7 @@ struct OfflineView: View {
                     .buttonStyle(.plain)
                 }
                 .onDelete { indexSet in
-                    for index in indexSet { model.remove(model.offline[index]) }
+                    for index in indexSet { model.remove(visible[index]) }
                 }
             }
             .listStyle(.plain)

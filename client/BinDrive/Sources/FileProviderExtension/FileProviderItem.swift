@@ -134,6 +134,10 @@ final class FileProviderItem: NSObject, NSFileProviderItem, NSFileProviderItemDe
         (isFolder ? remoteFolderDigest(version.metadataVersion) : version.contentVersion).base64EncodedString()
     }
 
+    static func areLocalDateFields(_ fields: NSFileProviderItemFields) -> Bool {
+        !fields.isEmpty && fields.subtracting([.lastUsedDate, .creationDate]).isEmpty
+    }
+
     static func hasSameNamespace(requested: NSFileProviderItem, current: FileProviderItem) -> Bool {
         requested.itemIdentifier == current.itemIdentifier && requested.filename == current.filename
             && requested.parentItemIdentifier == current.parentItemIdentifier

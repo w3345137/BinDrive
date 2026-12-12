@@ -3,9 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$(go env GOPATH)/bin:$PATH"
-go get -tool golang.org/x/mobile/cmd/gobind
-go install golang.org/x/mobile/cmd/gomobile@latest
-go install golang.org/x/mobile/cmd/gobind@latest
+# Build both commands from the same version already pinned in go.mod.
+go install -mod=readonly golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd/gobind
 OUTPUT=../BinDriveiOS/Frameworks
 mkdir -p "$OUTPUT"
 gomobile bind -target=ios,iossimulator -iosversion=17.0 -o "$OUTPUT/Mobile.xcframework" .

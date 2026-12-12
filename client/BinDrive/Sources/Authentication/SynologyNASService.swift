@@ -89,9 +89,9 @@ public struct MobilePairing: Codable, Equatable, Sendable {
     public var root: String
     public var account: String
     public var password: String
-    /// Tailscale 授权密钥（可选）：带它手机端免浏览器授权直接入 Tailnet。
+    /// 远程组网预授权密钥（可选）：带它手机端免浏览器授权直接接入自建组网。
     public var authKey: String?
-    /// 局域网地址（可选）：手机与 NAS 同网时直连，完全不需要 Tailscale。
+    /// 局域网地址（可选）：手机与 NAS 同网时直连，不需要走远程组网。
     public var lanPeer: String?
     public init(bindrivePair: Int, peer: String, serverName: String, root: String, account: String, password: String, authKey: String? = nil, lanPeer: String? = nil) {
         self.bindrivePair = bindrivePair
@@ -130,7 +130,7 @@ public enum SharedNASConfigurationStore {
     public static func mobilePairingPayload(authKey: String = "") -> Data? {
         guard let configuration = try? loadConfiguration(),
               let password = try? loadPassword(account: configuration.account) else { return nil }
-        let target = (try? String(contentsOf: BinDrivePaths.tailscaleTargetURL(), encoding: .utf8))?
+        let target = (try? String(contentsOf: BinDrivePaths.remoteTunnelTargetURL(), encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let peer: String
         if !target.isEmpty {
@@ -254,47 +254,6 @@ public enum SharedNASConfigurationStore {
             kSecAttrAccessGroup as String: accessGroup
         ]
     }
-
-    /// Tailscale OAuth 客户端凭据（用于自动铸授权密钥），JSON 存共享钥匙串。
-    private static let oauthService = "com.workbuddy.bindrive.tailscale-oauth"
-
-    public static func saveTailscaleOAuth(clientID: String, clientSecret: String,
-                                          tag: String = "tag:bindrive-mobile") throws {
-        let data = try JSONEncoder().encode(["clientID": clientID, "clientSecret": clientSecret, "tag": tag])
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: oauthService,
-            kSecAttrAccount as String: "default",
-            kSecAttrAccessGroup as String: accessGroup
-        ]
-        let attributes = [kSecValueData as String: data,
-                          kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock] as [String: Any]
-        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if updateStatus == errSecSuccess { return }
-        guard updateStatus == errSecItemNotFound else { throw SynologyNASError.keychain(updateStatus) }
-        var insertion = query
-        attributes.forEach { insertion[$0.key] = $0.value }
-        let status = SecItemAdd(insertion as CFDictionary, nil)
-        guard status == errSecSuccess else { throw SynologyNASError.keychain(status) }
-    }
-
-    public static func loadTailscaleOAuth() -> (clientID: String, clientSecret: String, tag: String)? {
-        var query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: oauthService,
-            kSecAttrAccount as String: "default",
-            kSecAttrAccessGroup as String: accessGroup
-        ]
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data,
-              let decoded = try? JSONDecoder().decode([String: String].self, from: data),
-              let id = decoded["clientID"], !id.isEmpty,
-              let secret = decoded["clientSecret"], !secret.isEmpty else { return nil }
-        return (id, secret, decoded["tag"] ?? "tag:bindrive-mobile")
-    }
 }
 
 public actor SynologyNASService {
@@ -397,7 +356,7 @@ public actor SynologyNASService {
             throw SynologyNASError.missingCredential
         }
         let savedIdentity = configuration
-        if let runtime = try? BinDriveTailscaleRuntimeStore.load(),
+        if let runtime = try? BinDriveTunnelRuntimeStore.load(),
            let remoteBaseURL = runtime.remoteBaseURL {
             configuration = configuration.withRemoteBaseURL(remoteBaseURL)
         }
@@ -407,7 +366,7 @@ public actor SynologyNASService {
             deviceAuthorization: try SharedNASConfigurationStore.loadDeviceAuthorization(for: configuration),
             forceRemoteOnly: BinDriveNASRouteOverrideStore.isRemoteOnlyEnabled(),
             remoteEndpointProvider: {
-                (try? BinDriveTailscaleRuntimeStore.load())?.remoteBaseURL
+                (try? BinDriveTunnelRuntimeStore.load())?.remoteBaseURL
             },
             certificatePinProvider: {
                 // Only a pin explicitly saved for this same configured server
@@ -2683,7 +2642,6 @@ public enum SynologyNASError: LocalizedError {
     case api(Int)
     case taskTimedOut
     case indexTaskUnavailable
-    case tailscaleAPI(Int)
     /// The local tunnel helper is being rebuilt; the request never left the app.
     case tunnelRestarting
 
@@ -2700,7 +2658,7 @@ public enum SynologyNASError: LocalizedError {
         case let .keychain(status):
             "NAS 共享钥匙串访问失败（\(status)）"
         case .noReachableEndpoint:
-            "局域网和 Tailscale 均无法连接 NAS"
+            "局域网和远程组网均无法连接 NAS"
         case .invalidResponse:
             "NAS 返回了无效响应"
         case let .invalidPath(path):
@@ -2717,8 +2675,6 @@ public enum SynologyNASError: LocalizedError {
             "NAS 文件操作等待超时"
         case .indexTaskUnavailable:
             "NAS 索引计划任务缺失、停用或配置不匹配"
-        case .tailscaleAPI(let status):
-            "Tailscale API 请求失败（\(status)）"
         case .tunnelRestarting:
             "NAS 链路正在重建，稍后自动重试"
         }
@@ -2750,6 +2706,14 @@ public enum SynologyFormEncoding {
 public enum NASProviderErrorPolicy {
     /// A rebuild catalog can be incomplete even after the system finishes its
     /// traversal. An absent row alone cannot authorize removing a local item.
+    public static func downloadWaitsForConnection(_ mapped: NSError) -> Bool {
+        mapped.domain == NSFileProviderErrorDomain && mapped.code == NSFileProviderError.serverUnreachable.rawValue
+    }
+
+    public static func downloadWasCancelled(_ mapped: NSError) -> Bool {
+        mapped.domain == NSCocoaErrorDomain && mapped.code == NSUserCancelledError
+    }
+
     public static func missingCatalogItem(rebuildActive: Bool, hasVerifiedTombstone: Bool = false) -> Error {
         if rebuildActive && !hasVerifiedTombstone {
             return NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError,
@@ -2845,7 +2809,7 @@ public enum NASProviderErrorPolicy {
             case 402, 410, 421: return fp(.serverUnreachable)
             default: return fp(.cannotSynchronize)
             }
-        case .invalidResponse, .taskTimedOut, .indexTaskUnavailable, .tailscaleAPI: return fp(.cannotSynchronize)
+        case .invalidResponse, .taskTimedOut, .indexTaskUnavailable: return fp(.cannotSynchronize)
         }
     }
 }

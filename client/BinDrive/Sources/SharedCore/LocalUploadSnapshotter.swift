@@ -521,6 +521,41 @@ public enum LocalUploadSnapshotter {
         return digest.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Compute digests of a File Provider staging file without creating a new
+    /// capture copy, so repeated retries of identical bytes can safely reuse an
+    /// already verified unbound capture.
+    public static func systemStagingDigests(contents: URL) throws -> (byteCount: Int64, sha256: String, md5: String) {
+        guard contents.isFileURL else { throw LocalUploadCaptureError.unsafePath }
+        let access = contents.startAccessingSecurityScopedResource()
+        defer { if access { contents.stopAccessingSecurityScopedResource() } }
+        let source = Darwin.open(contents.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard source >= 0 else { throw LocalUploadCaptureError.system(errno) }
+        defer { close(source) }
+        var before = stat(), after = stat()
+        guard fstat(source, &before) == 0 else { throw LocalUploadCaptureError.system(errno) }
+        guard before.st_mode & S_IFMT == S_IFREG else { throw LocalUploadCaptureError.unsupportedType }
+        guard before.st_flags & dataless == 0 else { throw LocalUploadCaptureError.dataless }
+        let reader = FileHandle(fileDescriptor: source, closeOnDealloc: false)
+        var sha = SHA256(), md5 = Insecure.MD5()
+        var total: Int64 = 0
+        while try autoreleasepool(invoking: {
+            try Task.checkCancellation()
+            guard let bytes = try reader.read(upToCount: 1_048_576), !bytes.isEmpty else { return false }
+            total += Int64(bytes.count)
+            sha.update(data: bytes); md5.update(data: bytes); return true
+        }) {}
+        guard fstat(source, &after) == 0,
+              total == before.st_size,
+              generation(before) == generation(after) else {
+            throw LocalUploadCaptureError.sourceChanged
+        }
+        return (
+            byteCount: total,
+            sha256: sha.finalize().map { String(format: "%02x", $0) }.joined(),
+            md5: md5.finalize().map { String(format: "%02x", $0) }.joined()
+        )
+    }
+
     /// A native File Provider callback grants access to the supplied staging
     /// file, not necessarily its parent directory. Open that exact regular
     /// file; never traverse its parent or use this path for visible cloud files.

@@ -8,10 +8,10 @@ import Foundation
 ///   BinDrive --agent-status                      只读状态快照（JSON）
 ///   BinDrive --agent-nas-dashboard               读取运行中的 NAS 看板（JSON）
 ///   BinDrive --agent-set-feature nas off         关/开某个功能页签
-///   BinDrive --agent-set-remote-access on        开/关外网访问（Tailscale）
+///   BinDrive --agent-set-remote-access on        开/关外网访问（自建远程组网）
 ///   BinDrive --agent-set-remote-target 100.x.x.x:5001   设 NAS 的 tailnet 地址
 ///
-/// Tailscale 配置链是为智能体驱动设计的主线：status 里的
+/// 外网访问配置链是为智能体驱动设计的主线：status 里的
 /// remoteAccess.nextStep 直接给出机读的下一步（disabled / set-target /
 /// authorize / wait / ready），智能体按它轮询推进即可完成整条配置，
 /// 不需要理解 helper 的内部状态机。
@@ -19,7 +19,7 @@ import Foundation
 /// - 全部是独立短进程，不与运行中的 App 抢端口、不启动任何网络服务；
 /// - 写操作只改 UserDefaults，然后发 Darwin 通知，运行中的 App 收到后
 ///   重读并执行与用户在面板里点开关完全相同的启停路径；
-/// - 授权类动作（Tailscale 授权链接）不代开浏览器，只在 status 里暴露
+/// - 授权类动作（组网授权链接）不代开浏览器，只在 status 里暴露
 ///   authURL，由智能体自己决定何时 `open`。
 enum AgentInterface {
     /// 运行中的 App 收到此通知后重读功能开关与外网访问设置
@@ -164,6 +164,8 @@ enum AgentInterface {
                 "phase": model.phase.rawValue, "title": status.title, "detail": status.detail,
                 "paused": model.isPaused, "licenseBlocked": model.isLicenseBlocked,
                 "systemPendingCount": nullable(model.dashboardSystemPendingCount),
+                "finderFailedFiles": model.finderUploadErrors.count,
+                "finderUploadErrors": model.finderUploadErrors,
                 "systemUploadPendingCount": nullable(model.dashboardSystemUploadPendingCount),
                 "systemPendingCountIsLimited": model.systemPendingCountIsLimited,
                 "systemTransferInProgress": model.systemTransferInProgress,
@@ -190,7 +192,7 @@ enum AgentInterface {
             "pinned": nullable(pinned),
             "pendingTransfers": nullable(pending),
             "localDownloaded": ["files": Int64(model.localDownloadedFileCount), "bytes": model.localDownloadedBytes],
-            "remoteAccess": ["enabled": model.isRemoteAccessEnabled, "message": model.tailscaleConnectionMessage],
+            "remoteAccess": ["enabled": model.isRemoteAccessEnabled, "message": model.tunnelConnectionMessage],
             "fileActivity": ["activeCount": active.count, "recent": model.visibleDashboardActivities.map(activityReport)],
         ]
     }
@@ -262,14 +264,14 @@ enum AgentInterface {
         let spotlightOccupiesCmdSpace: Bool
         let remoteAccessEnabled: Bool
         let target: String
-        let runtime: BinDriveTailscaleRuntime?
+        let runtime: BinDriveTunnelRuntime?
         let nasConfigured: Bool
         let clipboardCount: Int
 
         @MainActor
         static func live(defaults: UserDefaults) -> Self {
             let bundle = Bundle.main
-            let target = (try? String(contentsOf: BinDrivePaths.tailscaleTargetURL(), encoding: .utf8))?
+            let target = (try? String(contentsOf: BinDrivePaths.remoteTunnelTargetURL(), encoding: .utf8))?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let clipboardCount = (try? BinDrivePaths.clipboardHistoryDirectoryURL())
                 .map { ClipboardHistoryModel.load(from: $0).count } ?? 0
@@ -286,7 +288,7 @@ enum AgentInterface {
                 spotlightOccupiesCmdSpace: SetupChecklistModel.probeSpotlightCmdSpace(),
                 remoteAccessEnabled: AppModel.resolveRemoteAccessEnabled(defaults: defaults),
                 target: target,
-                runtime: try? BinDriveTailscaleRuntimeStore.load(),
+                runtime: try? BinDriveTunnelRuntimeStore.load(),
                 nasConfigured: AppModel.storedNASConfigurationIsComplete(),
                 clipboardCount: clipboardCount
             )
@@ -317,7 +319,7 @@ enum AgentInterface {
             remoteAccess["state"] = runtime.status
             remoteAccess["summary"] = runtime.connectionSummary
             if let dataPath = runtime.dataPath { remoteAccess["dataPath"] = dataPath }
-            if let ips = runtime.tailscaleIPs { remoteAccess["tailscaleIPs"] = ips }
+            if let ips = runtime.tunnelIPs { remoteAccess["tunnelIPs"] = ips }
             if let backendState = runtime.backendState { remoteAccess["backendState"] = backendState }
             if let controlStatus = runtime.controlStatus { remoteAccess["controlStatus"] = controlStatus }
             if let latency = runtime.latencyMS { remoteAccess["latencyMS"] = latency }
@@ -412,7 +414,7 @@ enum AgentInterface {
     /// authorize → authURL 已给出，open 它完成登录授权；
     /// wait → helper 正在启动/重连，稍后重新轮询；ready → 配置完成。
     nonisolated static func remoteNextStep(
-        enabled: Bool, target: String, runtime: BinDriveTailscaleRuntime?
+        enabled: Bool, target: String, runtime: BinDriveTunnelRuntime?
     ) -> String {
         guard enabled else { return "disabled" }
         guard !target.isEmpty else { return "set-target" }
@@ -423,10 +425,10 @@ enum AgentInterface {
 
     static func setRemoteTarget(
         _ targetArgument: String,
-        write: (String) throws -> Void = { try BinDriveTailscaleRuntimeStore.saveTarget($0) },
+        write: (String) throws -> Void = { try BinDriveTunnelRuntimeStore.saveTarget($0) },
         notify: (Notification.Name) -> Void = postDefaultsChanged
     ) -> Int32 {
-        guard let normalized = AppModel.normalizedTailscaleTarget(targetArgument) else {
+        guard let normalized = AppModel.normalizedTunnelTarget(targetArgument) else {
             printJSON(["ok": false, "error": "格式应为「主机:端口」，例如 100.64.0.1:5001"])
             return 2
         }

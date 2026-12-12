@@ -378,6 +378,7 @@ extension LocalUploadTransportTests {
         let offsets = await resumed.values()
         XCTAssertEqual(offsets, [NASChunkDownloadCache.chunkSize * 2])
         XCTAssertEqual(try Data(contentsOf: destination), body)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path), [])
         // An occupied destination is never overwritten, even after verification.
         do {
             try await NASChunkDownloadCache.download(key: "scope/object/newhash", total: 3, sha256: NASChunkDownloadCache.digest(Data([1,2,3])), root: cache, destination: destination, progress: nil) { _,_ in Data([1,2,3]) }

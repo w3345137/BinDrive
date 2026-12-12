@@ -57,6 +57,22 @@ enum ReviewDemoCode {
 
 /// 本机钥匙串（不同步）：NAS 密码按「地址|域名|账号」区分，避免换 NAS 时串号。
 enum CredentialStore {
+    static func deviceIdentity(create: () throws -> String) throws -> String {
+        let account = "managed-reader-identity-v1"
+        var lookup = query(account)
+        lookup[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(lookup as CFDictionary, &result)
+        if status == errSecSuccess, let data = result as? Data, let identity = String(data: data, encoding: .utf8) { return identity }
+        guard status == errSecItemNotFound else { throw failure(status) }
+        let identity = try create()
+        var add = query(account)
+        add[kSecValueData as String] = Data(identity.utf8)
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let added = SecItemAdd(add as CFDictionary, nil)
+        guard added == errSecSuccess else { throw failure(added) }
+        return identity
+    }
     static func read(_ account: String) -> String {
         var q = query(account); q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -96,6 +112,7 @@ struct NASFile: Decodable, Identifiable, Hashable {
         var time: Timestamp?
         struct Timestamp: Decodable, Hashable { var mtime: Int64?; var crtime: Int64? }
     }
+    var readerVersion: ReaderVersion? = nil
     var modifiedAt: Int64? { additional?.time?.mtime }
     var id: String { path }
     var size: Int64 { additional?.size ?? -1 }
@@ -134,7 +151,11 @@ struct NASFile: Decodable, Identifiable, Hashable {
     }
 }
 struct Listing: Decodable {
-    struct Payload: Decodable { var files: [NASFile]; var total: Int }
+    struct Payload: Decodable {
+        var files: [NASFile]
+        var total: Int
+        var snapshot: String? = nil
+    }
     var data: Payload
 }
 struct NetworkStatus: Decodable { var state: String; var authURL: String }
@@ -162,10 +183,35 @@ struct OfflineFile: Codable, Identifiable {
     var size: Int64
     var savedAt: Date
     var remoteModifiedAt: Int64? = nil
+    var readerRevision: String? = nil
 
     func matches(_ file: NASFile) -> Bool {
+        if let version = file.readerVersion { return readerRevision == version.revision && size == version.size }
         guard size >= 0, size == file.size,
               let version = remoteModifiedAt, let current = file.modifiedAt else { return false }
         return version == current
+    }
+}
+
+extension OfflineFile {
+    static func save(_ entries: [OfflineFile], storage: URL) throws {
+        try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
+        try JSONEncoder().encode(entries).write(to: storage.appendingPathComponent("index.json"), options: .atomic)
+    }
+
+    // The index is the publication point. Never replace the file referenced by
+    // the previous index before its successor has been atomically published.
+    func publish(replacing previous: [OfflineFile], storage: URL) throws -> [OfflineFile] {
+        let next = [self] + previous.filter { $0.id != id }
+        try Self.save(next, storage: storage)
+        for item in previous where item.id == id && !next.contains(where: { $0.localPath == item.localPath }) {
+            let parts = item.localPath.split(separator: "/")
+            guard parts.count == 2, parts.allSatisfy({ $0 != "." && $0 != ".." }) else { continue }
+            let body = storage.appendingPathComponent(item.localPath)
+            try? FileManager.default.removeItem(at: body)
+            // rmdir only removes empty directories.
+            _ = rmdir(body.deletingLastPathComponent().path)
+        }
+        return next
     }
 }

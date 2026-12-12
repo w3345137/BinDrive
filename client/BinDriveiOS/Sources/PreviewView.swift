@@ -11,7 +11,9 @@ struct PreviewView: View {
 
     var body: some View {
         Group {
-            if isText {
+            if url.pathExtension.lowercased() == "txt" {
+                TXTReader(url: url)
+            } else if isText {
                 TextFilePreview(url: url)
             } else if QLPreviewController.canPreview(url as NSURL) {
                 QuickLookPreview(url: url)

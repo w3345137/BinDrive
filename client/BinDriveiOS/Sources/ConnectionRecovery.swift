@@ -29,7 +29,9 @@ enum ConnectionFailure: String, Error, LocalizedError {
         if text.contains("nas 会话已失效") || text.contains("请先登录 nas") { return .session }
         if text.contains("context canceled") { return .cancelled }
         if text.contains("deadline exceeded") || text.contains("timeout") || text.contains("connection reset")
-            || text.contains("network is unreachable") || text.contains("backend in state") { return .network }
+            || text.contains("network is unreachable") || text.contains("backend in state")
+            || text.contains("同步服务返回 http 5") || text.contains("同步服务返回 http 408")
+            || text.contains("同步服务返回 http 429") { return .network }
         return .other
     }
 

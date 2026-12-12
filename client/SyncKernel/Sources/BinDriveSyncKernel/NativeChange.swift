@@ -36,36 +36,113 @@ public struct KernelNativeChange: Codable, Equatable, Sendable {
 
 extension SyncKernelStore {
     /// A later modification can still carry the base of an earlier local edit
-    /// whose NAS commit completed before the system accepted its reply. Only
-    /// that exact completed content intent may bridge the base. Callers must
-    /// still verify the current local bytes and use a conditional NAS mutation.
+    /// whose NAS commit completed before the system accepted its reply,
+    /// including when a split local metadata step (`-mtime` or `-move`) with
+    /// the same base token followed that content commit. Only a verified chain
+    /// of completed local intents ending at a matching content intent may
+    /// bridge the base. Callers must still verify the current local bytes and
+    /// use a conditional NAS mutation.
     public func permitsNativeModificationContinuation(nativeID: String, baseToken: String) throws -> Bool {
         guard let current = try objectVersion(nativeID), !current.record.deleted,
-              current.record.observation.kind == "file", let operationID = current.operationID,
-              let state = try objectState(nativeID), state.currentOperation == operationID,
-              state.remoteConfirmed, !state.pendingProjection,
-              try operationState(operationID) == "committed" else { return false }
-        let suffix = "-contents"
-        guard operationID.hasSuffix(suffix),
-              let raw = try db.scalar("SELECT payload FROM native_changes WHERE id=? AND object_id=? AND complete=1",
-                [.text(String(operationID.dropLast(suffix.count))), .text(nativeID)]) else { return false }
-        let change = try JSONDecoder().decode(KernelNativeChange.self, from: Data(raw.utf8))
-        guard change.action == "modify", change.baseToken == baseToken, change.contentID == operationID,
-              change.original.record.native_id == nativeID,
-              current.parentID == change.parentID, current.record.observation.path == change.relativePath,
-              current.localGeneration == change.generation,
-              let payloadID = change.payloadID, let payload = try nativePayload(payloadID),
-              current.record.observation.matchesBody(sha256: payload.sha256, size: payload.byteCount, md5: payload.md5) else { return false }
-        if change.original.record.observation.path != change.relativePath {
-            guard let moveRequest = try boundObjectMutation(operationID: change.moveID), moveRequest.action == "move",
-                  moveRequest.expected_revision == change.original.record.revision,
-                  let moved = try objectMutationReceipt(operationID: change.moveID),
-                  moved.object.observation.path == change.relativePath,
-                  let contentRequest = try boundObjectMutation(operationID: change.contentID),
-                  contentRequest.expected_revision == moved.object.revision else { return false }
-            try moved.validate(for: moveRequest)
-        } else if change.original.parentID != change.parentID { return false }
-        return true
+              current.record.observation.kind == "file", let headOperationID = current.operationID,
+              let state = try objectState(nativeID), state.currentOperation == headOperationID,
+              state.remoteConfirmed, !state.pendingProjection else { return false }
+        var stepVersion = current
+        var visited = Set<String>()
+        let maxSteps = 16
+        while let stepOperationID = stepVersion.operationID {
+            guard visited.insert(stepOperationID).inserted, visited.count <= maxSteps,
+                  !stepVersion.record.deleted, stepVersion.record.id == current.record.id,
+                  stepVersion.record.native_id == nativeID, stepVersion.record.observation.kind == "file",
+                  try operationState(stepOperationID) == "committed" else { return false }
+            if stepOperationID.hasSuffix("-contents") {
+                let changeID = String(stepOperationID.dropLast("-contents".count))
+                guard let raw = try db.scalar("SELECT payload FROM native_changes WHERE id=? AND object_id=? AND complete=1",
+                    [.text(changeID), .text(nativeID)]) else { return false }
+                let change = try JSONDecoder().decode(KernelNativeChange.self, from: Data(raw.utf8))
+                guard change.action == "modify", change.baseToken == baseToken, change.contentID == stepOperationID,
+                      change.original.record.native_id == nativeID,
+                      stepVersion.parentID == change.parentID, stepVersion.record.observation.path == change.relativePath,
+                      stepVersion.localGeneration == change.generation,
+                      let payloadID = change.payloadID, let payload = try nativePayload(payloadID),
+                      stepVersion.record.observation.matchesBody(sha256: payload.sha256, size: payload.byteCount, md5: payload.md5),
+                      current.record.observation.matchesBody(sha256: payload.sha256, size: payload.byteCount, md5: payload.md5),
+                      let contentRequest = try boundObjectMutation(operationID: change.contentID), contentRequest.action == "replace",
+                      let contentReceipt = try objectMutationReceipt(operationID: change.contentID),
+                      contentReceipt.object == stepVersion.record else { return false }
+                try contentReceipt.validate(for: contentRequest)
+                if change.original.record.observation.path != change.relativePath {
+                    guard let moveRequest = try boundObjectMutation(operationID: change.moveID), moveRequest.action == "move",
+                          moveRequest.expected_revision == change.original.record.revision,
+                          let moved = try objectMutationReceipt(operationID: change.moveID),
+                          moved.object.observation.path == change.relativePath,
+                          contentRequest.expected_revision == moved.object.revision else { return false }
+                    try moved.validate(for: moveRequest)
+                } else if change.original.parentID != change.parentID || contentRequest.expected_revision != change.original.record.revision {
+                    return false
+                }
+                return true
+            }
+            if stepOperationID.hasSuffix("-mtime") {
+                let changeID = String(stepOperationID.dropLast("-mtime".count))
+                guard let raw = try db.scalar("SELECT payload FROM native_changes WHERE id=? AND object_id=? AND complete=1",
+                    [.text(changeID), .text(nativeID)]) else { return false }
+                let change = try JSONDecoder().decode(KernelNativeChange.self, from: Data(raw.utf8))
+                let expectedGeneration = change.generation.hasPrefix("namespace:") ? ("metadata:" + change.key) : change.generation
+                guard change.action == "modify", change.baseToken == baseToken, change.timestampID == stepOperationID,
+                      change.payloadID == nil, let targetMTime = change.requestedMTimeNS,
+                      change.original.record.native_id == nativeID, change.original.record.id == current.record.id,
+                      !change.original.record.deleted,
+                      stepVersion.parentID == change.parentID, stepVersion.record.observation.path == change.relativePath,
+                      stepVersion.localGeneration == expectedGeneration,
+                      try operation(stepOperationID)?.generation == expectedGeneration,
+                      let timeRequest = try boundObjectMutation(operationID: change.timestampID),
+                      timeRequest.action == "set-mtime", timeRequest.mtime_ns == targetMTime,
+                      let timeReceipt = try objectMutationReceipt(operationID: change.timestampID),
+                      timeReceipt.object == stepVersion.record else { return false }
+                try timeReceipt.validate(for: timeRequest)
+                let priorObs = change.original.record.observation, currObs = stepVersion.record.observation
+                guard currObs.sha256 == priorObs.sha256, currObs.size == priorObs.size,
+                      currObs.md5 == priorObs.md5, currObs.digest_version == priorObs.digest_version else { return false }
+                if change.original.record.observation.path != change.relativePath {
+                    guard let moveRequest = try boundObjectMutation(operationID: change.moveID), moveRequest.action == "move",
+                          moveRequest.expected_revision == change.original.record.revision,
+                          let moved = try objectMutationReceipt(operationID: change.moveID),
+                          moved.object.observation.path == change.relativePath,
+                          timeRequest.expected_revision == moved.object.revision else { return false }
+                    try moved.validate(for: moveRequest)
+                } else if change.original.parentID != change.parentID || timeRequest.expected_revision != change.original.record.revision {
+                    return false
+                }
+                stepVersion = change.original
+                continue
+            }
+            if stepOperationID.hasSuffix("-move") {
+                let changeID = String(stepOperationID.dropLast("-move".count))
+                guard let raw = try db.scalar("SELECT payload FROM native_changes WHERE id=? AND object_id=? AND complete=1",
+                    [.text(changeID), .text(nativeID)]) else { return false }
+                let change = try JSONDecoder().decode(KernelNativeChange.self, from: Data(raw.utf8))
+                guard change.action == "modify", change.baseToken == baseToken, change.moveID == stepOperationID,
+                      change.payloadID == nil, change.requestedMTimeNS == nil,
+                      change.original.record.native_id == nativeID, change.original.record.id == current.record.id,
+                      !change.original.record.deleted,
+                      change.original.record.observation.path != change.relativePath,
+                      stepVersion.parentID == change.parentID, stepVersion.record.observation.path == change.relativePath,
+                      stepVersion.localGeneration == change.generation,
+                      let moveRequest = try boundObjectMutation(operationID: change.moveID), moveRequest.action == "move",
+                      moveRequest.expected_revision == change.original.record.revision,
+                      let moved = try objectMutationReceipt(operationID: change.moveID),
+                      moved.object == stepVersion.record else { return false }
+                try moved.validate(for: moveRequest)
+                let priorObs = change.original.record.observation, currObs = stepVersion.record.observation
+                guard currObs.sha256 == priorObs.sha256, currObs.size == priorObs.size,
+                      currObs.md5 == priorObs.md5, currObs.digest_version == priorObs.digest_version else { return false }
+                stepVersion = change.original
+                continue
+            }
+            return false
+        }
+        return false
     }
 
     /// Bind an intent to the durable object head, not only a content token or
@@ -201,17 +278,29 @@ extension SyncKernelStore {
 
     public func pendingNativeChanges(limit: Int = 16, dispatchAt: Date? = nil) throws -> [KernelNativeChange] {
         guard (1...128).contains(limit) else { throw KernelError.invalidInput }
-        // A delete has one operation. Respect its existing retry schedule at
-        // the outer admission point as well as at the final lease.
+        // Audit reads stay ordered and never advance dispatch. The cursor is a
+        // scheduling hint only: durable intents survive restart independently.
         let schedule = dispatchAt == nil ? "" : """
-             AND NOT EXISTS (
-                 SELECT 1 FROM dispatch_schedule d WHERE d.operation_id=n.id || '-delete'
-                   AND d.not_before>? AND json_extract(n.payload,'$.action')='delete')
+            AND NOT EXISTS (
+                SELECT 1 FROM dispatch_schedule d JOIN operations o ON o.id=d.operation_id
+                WHERE d.operation_id IN (n.id||'-move', n.id||'-contents', n.id||'-mtime', n.id||'-delete')
+                  AND o.object_id=n.object_id AND o.state!='committed' AND d.not_before>?)
             """
-        let values: [SQLValue] = dispatchAt.map { [.integer(Int64($0.timeIntervalSince1970))] } ?? []
-        return try db.rows("SELECT n.payload FROM native_changes n WHERE n.complete=0" + schedule + " ORDER BY n.rowid LIMIT ?",
-                           values + [.integer(Int64(limit))]).map { row in
-            guard let raw = row[0] else { throw KernelError.schemaMismatch }
+        func page(after cursor: Int64) throws -> [[String?]] {
+            var args: [SQLValue] = [.integer(cursor)]
+            if let dispatchAt { args.append(.integer(Int64(dispatchAt.timeIntervalSince1970))) }
+            args.append(.integer(Int64(limit)))
+            return try db.rows("SELECT n.rowid,n.payload FROM native_changes n WHERE n.complete=0 AND n.rowid>? " +
+                               schedule + " ORDER BY n.rowid LIMIT ?", args)
+        }
+        let cursor = dispatchAt == nil ? 0 : nativeDispatchCursor
+        var rows = try page(after: cursor)
+        if rows.isEmpty && cursor != 0 { rows = try page(after: 0) }
+        if dispatchAt != nil {
+            nativeDispatchCursor = rows.count == limit ? Int64(rows.last?[0] ?? "") ?? 0 : 0
+        }
+        return try rows.map { row in
+            guard let raw = row[1] else { throw KernelError.schemaMismatch }
             return try JSONDecoder().decode(KernelNativeChange.self, from: Data(raw.utf8))
         }
     }

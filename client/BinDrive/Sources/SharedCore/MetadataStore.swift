@@ -119,6 +119,15 @@ public actor MetadataStore {
             throw MetadataStoreError.sqlite(message)
         }
         do {
+            let registered = sqlite3_create_function_v2(database, "bindrive_finder_metadata", 1,
+                SQLITE_UTF8 | SQLITE_DETERMINISTIC, nil, { context, _, values in
+                    guard let value = values?[0], let text = sqlite3_value_text(value) else {
+                        sqlite3_result_int(context, 0); return
+                    }
+                    let name = (String(cString: text) as NSString).lastPathComponent
+                    sqlite3_result_int(context, NASUploadPolicy.keepsLocalOnly(name: name, isFolder: false) ? 1 : 0)
+                }, nil, nil, nil)
+            guard registered == SQLITE_OK else { throw MetadataStoreError.sqlite(String(cString: sqlite3_errmsg(database))) }
             if readOnly {
                 sqlite3_busy_timeout(database, 5_000)
                 try Self.checkSchemaRevision(Self.schemaVersion(database))

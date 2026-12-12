@@ -94,16 +94,16 @@ final class AgentInterfaceTests: XCTestCase {
         XCTAssertFalse(AppModel.resolveRemoteAccessEnabled(stored: nil, priorStateExists: false))
     }
 
-    // MARK: - tailnet 地址规整
+    // MARK: - 远程组网地址规整
 
-    func testNormalizedTailscaleTarget() {
-        XCTAssertEqual(AppModel.normalizedTailscaleTarget("100.64.0.10:5001"), "100.64.0.10:5001")
-        XCTAssertEqual(AppModel.normalizedTailscaleTarget("  nas.ts.net:5001 \n"), "nas.ts.net:5001")
-        XCTAssertNil(AppModel.normalizedTailscaleTarget("no-port"))
-        XCTAssertNil(AppModel.normalizedTailscaleTarget(":5001"))
-        XCTAssertNil(AppModel.normalizedTailscaleTarget("host:"))
-        XCTAssertNil(AppModel.normalizedTailscaleTarget("https://nas:5001"))
-        XCTAssertNil(AppModel.normalizedTailscaleTarget("has space:5001"))
+    func testNormalizedTunnelTarget() {
+        XCTAssertEqual(AppModel.normalizedTunnelTarget("100.64.0.10:5001"), "100.64.0.10:5001")
+        XCTAssertEqual(AppModel.normalizedTunnelTarget("  nas.example.local:5001 \n"), "nas.example.local:5001")
+        XCTAssertNil(AppModel.normalizedTunnelTarget("no-port"))
+        XCTAssertNil(AppModel.normalizedTunnelTarget(":5001"))
+        XCTAssertNil(AppModel.normalizedTunnelTarget("host:"))
+        XCTAssertNil(AppModel.normalizedTunnelTarget("https://nas:5001"))
+        XCTAssertNil(AppModel.normalizedTunnelTarget("has space:5001"))
     }
 
     // MARK: - 功能开关外部重读

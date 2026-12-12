@@ -33,7 +33,7 @@ class ReleaseArtifactTests(unittest.TestCase):
             item = root.find("item")
             self.assertEqual(item.find(f"{{{SPARKLE}}}version").text, "452")
             enclosure = item.find("enclosure")
-            self.assertEqual(enclosure.attrib["url"], "https://github.com/w3345137/BinDrivereleases/BinDrive-0.1.0-452.dmg")
+            self.assertEqual(enclosure.attrib["url"], "https://github.com/w3345137/BinDrive/releases/BinDrive-0.1.0-452.dmg")
             self.assertEqual(enclosure.attrib[f"{{{SPARKLE}}}edSignature"], "test&signature")
 
     def test_invalid_version_cannot_become_an_artifact_path(self):

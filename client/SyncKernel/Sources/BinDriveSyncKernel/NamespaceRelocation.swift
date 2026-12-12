@@ -11,6 +11,19 @@ extension PreparedNamespaceEntry {
 }
 
 extension SyncKernelStore {
+    func namespaceProof(_ version: KernelObjectVersion) throws -> KernelNamespaceBaselineProof? {
+        if let proof = version.namespaceBase { return proof }
+        return try importedBaseline(objectID: version.record.native_id)?.observation.namespaceBase
+    }
+
+    public func initialNamespaceProof(nativeID: String) throws -> KernelNamespaceBaselineProof? {
+        guard let version = try objectVersion(nativeID), version.operationID == nil, !version.record.deleted else { return nil }
+        if let proof = version.namespaceBase { return proof }
+        guard let baseline = try importedBaseline(objectID: nativeID),
+              version.record == baseline.receipt.object else { return nil }
+        return baseline.observation.namespaceBase
+    }
+
     /// Only completed, digest-bound moves in this namespace can relocate dormant
     /// descendants. Path similarity or the current catalog alone grants nothing.
     public func relocatedNamespacePath(_ original: String, epoch: String, sourceSHA256: String) throws -> String {
@@ -28,8 +41,7 @@ extension SyncKernelStore {
             guard !from.isEmpty else { continue }
             let affected = paths.indices.filter { paths[$0].hasPrefix(from + "/") }
             guard !affected.isEmpty,
-                  let baseline = try importedBaseline(objectID: change.original.record.native_id),
-                  let proof = baseline.observation.namespaceBase,
+                  let proof = try namespaceProof(change.original),
                   proof.epoch == epoch, proof.sourceSHA256 == sourceSHA256 else { continue }
             guard let request = try boundObjectMutation(operationID: id), request.action == "move",
                   request.object_id == change.original.record.id,
